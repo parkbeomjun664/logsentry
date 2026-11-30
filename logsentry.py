@@ -2312,7 +2312,7 @@ _DASHBOARD_HTML = """<!doctype html>
   .modal .mh h3 { margin:0; font-size:19px; }
   .modal .mx { cursor:pointer; color:var(--muted); font-size:22px; background:none; border:none; }
   .modal .mb { padding:22px 26px 26px; }
-  .kv { display:grid; grid-template-columns:120px 1fr; gap:11px 18px; font-size:15px; margin-bottom:22px; }
+  .kv { display:grid; grid-template-columns:104px 1fr; gap:10px 16px; font-size:14px; margin-bottom:18px; align-items:baseline; }
   .kv .k { color:var(--muted); }
   .kv .v { word-break:break-all; }
   .rec { background:var(--inset); border:1px solid var(--border); border-radius:10px; padding:16px 18px; }
@@ -2324,6 +2324,8 @@ _DASHBOARD_HTML = """<!doctype html>
   .rec ul { margin:10px 0 0; padding-left:20px; }
   .rec li { margin:7px 0; font-size:15px; line-height:1.55; }
   .caution { margin-top:13px; font-size:13.5px; color:var(--warn); line-height:1.55; }
+  .rec .rhead { font-size:14.5px; font-weight:600; color:var(--text); line-height:1.55; }
+  .recnote { margin-top:14px; padding-top:10px; border-top:1px solid var(--rowline); font-size:11.5px; color:var(--faint); line-height:1.5; }
   .sev { padding:2px 10px; border-radius:20px; font-size:12px; font-weight:600; }
   .sev.danger { background:var(--bdg-d-bg); color:var(--bdg-d-fg); }
   .sev.warn { background:var(--bdg-w-bg); color:var(--bdg-w-fg); }
@@ -2350,7 +2352,10 @@ _DASHBOARD_HTML = """<!doctype html>
   .bchip button { background:var(--btn-bg); color:var(--btn-fg); border:1px solid var(--border2);
                   border-radius:12px; padding:1px 9px; font-size:11px; cursor:pointer; }
   /* 상세창 안의 실제 조치 버튼 */
-  .actions { margin-top:16px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .actions { margin-top:18px; }
+  .actrow { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:9px 0; }
+  .actrow + .actrow { border-top:1px solid var(--rowline); }
+  .actlbl { font-size:11px; color:var(--faint); min-width:40px; flex:none; letter-spacing:.02em; }
   /* 차분한 위계: 주 동작(차단/해제)만 채움, 나머지는 고스트 — 색 소음을 줄인다 */
   .actbtn { border:1px solid var(--border2); background:var(--btn-bg); color:var(--btn-fg);
             border-radius:8px; padding:8px 13px; font-size:13px; font-weight:600; cursor:pointer; }
@@ -3317,7 +3322,7 @@ function renderIpTimeline(ip){
   var ipq = esc(ip), isblk = BLOCKED.indexOf(ip) >= 0, local = isLocalIp(ip);
   document.getElementById('m-title').innerHTML = '📍 ' + ipq + inBadge(ip) + whereHtml(ip)
     + ' <span class="cnt" style="font-weight:400;color:var(--faint)">이 IP 기록 ' + IPROWS.length + '건</span>';
-  var acts = '<div class="actions">'
+  var acts = '<div class="actions"><div class="actrow">'
     + (isblk
         ? '<button class="actbtn unblock" onclick="unblockIp(&#39;' + ipq + '&#39;)">✅ 차단 해제</button>'
         : (local ? ''
@@ -3325,7 +3330,7 @@ function renderIpTimeline(ip){
               + '<button class="actbtn temp" onclick="doBlock(&#39;' + ipq + '&#39;,&#39;ip&#39;,600)">⏱️ 임시 10분</button>'))
     + '<button class="actbtn evic" onclick="doEvidence(&#39;' + ipq + '&#39;)">💾 증거 저장</button>'
     + '<button class="actbtn trust" onclick="doTrust(&#39;' + ipq + '&#39;)">🟢 오탐(신뢰)</button>'
-    + '<div class="ahint">' + (local
+    + '</div><div class="ahint">' + (local
         ? '사내·사설 주소예요. 오탐(신뢰)으로 두면 집계에서 빠져 숫자가 깔끔해져요.'
         : '조치는 누르면 한 번 더 확인 · 되돌리기 가능') + '</div></div>';
   if(!IPROWS.length){
@@ -3368,21 +3373,25 @@ function openDetailEntry(e){
     +   '</div>'
     + '<div class="rec">'
     +   '<h4>🤖 대응 추천 <span class="rtag">규칙 기반 · 참고용</span></h4>'
-    +   '<div class="disc">※ <b>참고용</b>이에요 — 확정 판단이 아니니 차단 전에 로그를 직접 확인하세요.</div>'
-    +   (rec.headline ? '<div>' + esc(rec.headline) + '</div>' : '')
+    +   (rec.headline ? '<div class="rhead">' + esc(rec.headline) + '</div>' : '')
     +   '<ul>' + acts + '</ul>'
     +   (rec.caution ? '<div class="caution">⚠ ' + esc(rec.caution) + '</div>' : '')
+    +   '<div class="recnote">※ 참고용이에요 — 확정 판단이 아니니, 차단하기 전에 로그를 직접 확인하세요.</div>'
     + '</div>'
     + '<div class="actions">'
-    +   (isblk
+    +   '<div class="actrow"><span class="actlbl">차단</span>'
+    +     (isblk
           ? '<button class="actbtn unblock" onclick="unblockIp(&#39;' + ipq + '&#39;)">✅ 차단 해제</button>'
           : '<button class="actbtn block" onclick="doBlock(&#39;' + ipq + '&#39;,&#39;ip&#39;,0)">🚫 영구 차단</button>'
           + '<button class="actbtn temp" onclick="doBlock(&#39;' + ipq + '&#39;,&#39;ip&#39;,600)">⏱️ 임시 10분</button>'
           + '<button class="actbtn subnet" onclick="doBlock(&#39;' + ipq + '&#39;,&#39;subnet&#39;,0)">🛡️ 대역 /24</button>')
-    +   '<button class="actbtn evic" onclick="doEvidence(&#39;' + ipq + '&#39;)">💾 증거 저장</button>'
-    +   '<button class="actbtn trust" onclick="doTrust(&#39;' + ipq + '&#39;)">🟢 오탐(신뢰)</button>'
-    +   '<button class="actbtn del" onclick="doDeleteLog()">🗑 기록 삭제</button>'
-    +   '<button class="actbtn del" onclick="doDeleteLogIp()">🗑 이 IP 기록 전체</button>'
+    +   '</div>'
+    +   '<div class="actrow"><span class="actlbl">기타</span>'
+    +     '<button class="actbtn evic" onclick="doEvidence(&#39;' + ipq + '&#39;)">💾 증거 저장</button>'
+    +     '<button class="actbtn trust" onclick="doTrust(&#39;' + ipq + '&#39;)">🟢 오탐(신뢰)</button>'
+    +     '<button class="actbtn del" onclick="doDeleteLog()">🗑 기록 삭제</button>'
+    +     '<button class="actbtn del" onclick="doDeleteLogIp()">🗑 이 IP 전체</button>'
+    +   '</div>'
     +   '<div class="ahint">삭제해도 삭제함으로 옮겨져 복구할 수 있어요 · 조치는 누르면 한 번 더 확인</div>'
     + '</div>';
   document.getElementById('overlay').classList.add('on');
