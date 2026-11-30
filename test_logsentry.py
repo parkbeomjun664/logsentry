@@ -19,7 +19,7 @@ from logsentry import (LoginTracker, _block_refusal, _host_ok, _post_allowed, _i
                        analyze_logins, block_ip, build_dashboard_payload,
                        build_timeline, detect_distributed, export_evidence,
                        delete_logs, delete_many, edge_blocked, load_config, load_deleted, load_history, load_trusted, purge_logs, restore_logs, open_db, parse_line,
-                       recent_intrusions, recommend, is_tool, send_webhook, store_events,
+                       recent_intrusions, intrusions_by_ip, recommend, is_tool, send_webhook, store_events,
                        trust_ip, unblock_ip, untrust_ip)
 
 # 기본 문턱(main 의 기본값과 같게)
@@ -1487,6 +1487,33 @@ class TestNotifyAndHealth(unittest.TestCase):
         finally:
             os.remove(p)
 
+
+class TestIntrusionsByIp(unittest.TestCase):
+    """[v3.15] 특정 IP 기록만 꺼내기 — 타임라인(최근 60건)에 없어도 DB에서."""
+
+    def test_by_ip(self):
+        fd, p = tempfile.mkstemp(suffix=".db"); os.close(fd)
+        try:
+            conn = open_db(p)
+            # 192.168.10.1 로 100건(오래된 것 포함) + 다른 IP 5건
+            for k in range(100):
+                conn.execute("INSERT INTO intrusion(ts, ip, path, status, kind, severity, seen_at) VALUES(?,?,?,?,?,?,?)",
+                             (f"2026-11-{10 + k % 20:02d}T09:00:{k % 60:02d}+09:00", "192.168.10.1",
+                              f"/x{k}", 404, "없는 주소", "경고", "x"))
+            for k in range(5):
+                conn.execute("INSERT INTO intrusion(ts, ip, path, status, kind, severity, seen_at) VALUES(?,?,?,?,?,?,?)",
+                             (f"2026-11-29T10:00:0{k}+09:00", "8.8.8.8", f"/y{k}", 404, "없는 주소", "경고", "x"))
+            conn.commit()
+            # 타임라인(최근 60)엔 8.8.8.8 이 최신이라 섞여 있지만, by_ip 는 그 IP 전체를 줌
+            rows = intrusions_by_ip(conn, "192.168.10.1")
+            self.assertEqual(len(rows), 100)                       # 60 넘는 전체
+            self.assertTrue(all(r["ip"] == "192.168.10.1" for r in rows))
+            self.assertIn("rec", rows[0])                          # 상세·조치용 rec 포함
+            self.assertEqual(rows[0]["ts_iso"] >= rows[-1]["ts_iso"], True)   # 최근 먼저
+            self.assertEqual(intrusions_by_ip(conn, "1.2.3.4"), [])
+            conn.close()
+        finally:
+            os.remove(p)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -870,6 +870,21 @@ def recent_intrusions(conn, limit=60):
     return out
 
 
+def intrusions_by_ip(conn, ip, limit=300):
+    """한 IP 의 침투 흔적 전체(최근 먼저) — 타임라인에 없어도 DB 에서 직접 꺼낸다."""
+    cur = conn.execute(
+        "SELECT ts, ip, path, status, method, ua, kind FROM intrusion"
+        " WHERE ip=? AND COALESCE(deleted,0)=0 ORDER BY ts DESC LIMIT ?", (ip, limit))
+    out = []
+    for ts, ip2, path, status, method, ua, kind in cur.fetchall():
+        try:
+            dt = datetime.fromisoformat(ts) if ts else None
+        except ValueError:
+            dt = None
+        out.append(_timeline_entry(_fmt_time(dt), ts, ip2, path, method, status, ua, kind))
+    return out
+
+
 # ──────────────────────────────────────────────────────────────────────────
 # IP 차단 엔진 — 상황판의 '이 IP 차단' 버튼이 호출. 실제 Windows 방화벽을 조작한다.
 #   안전장치: ① IP 형식 엄격 검증(명령어 주입 차단)  ② 자기자신·링크로컬 거부
@@ -2650,7 +2665,7 @@ function renderTop(d){
   var ipRows = ips.length ? ips.map(function(x){
     var w = Math.max(6, Math.round(x.count / maxI * 100));
     return '<div class="prow ' + (x.level === 'alert' ? 'alert' : '') + '" title="클릭=이 IP로 검색" '
-      + 'onclick="onSearch(&#39;' + esc(x.ip) + '&#39;, true)">'
+      + 'onclick="openIpTimeline(&#39;' + esc(x.ip) + '&#39;)">'
       + '<span class="bar" style="width:' + w + '%"></span>'
       + '<span class="lbl">' + esc(x.ip) + inBadge(x.ip) + whereHtml(x.ip) + '</span><span class="cnt">' + x.count + '</span></div>';
   }).join('') : '<div class="pempty">아직 없음 👍</div>';
@@ -3277,8 +3292,48 @@ function renderHistory(){
   document.getElementById('m-body').innerHTML = out;
 }
 
-function openDetail(i){
-  var e = LAST[i]; if(!e) return;
+// Top IP(또는 목록)에서 한 IP를 클릭 → 그 IP 기록만 모아 보기 + 바로 조치 (타임라인에 없어도 DB에서 꺼냄)
+var IPROWS = [];
+function openIpTimeline(ip){
+  HISTORY_OPEN = false; DELETED_OPEN = false;
+  showModal('📍 ' + esc(ip), '<div class="hempty">이 IP의 기록을 불러오는 중…</div>', true);
+  fetch('/api/ip?ip=' + encodeURIComponent(ip), {cache:'no-store'})
+    .then(function(r){ return r.json(); })
+    .then(function(d){ IPROWS = d.rows || []; renderIpTimeline(ip); })
+    .catch(function(){ document.getElementById('m-body').innerHTML = '<div class="hempty">불러오지 못했어요.</div>'; });
+}
+function renderIpTimeline(ip){
+  var ipq = esc(ip), isblk = BLOCKED.indexOf(ip) >= 0, local = isLocalIp(ip);
+  document.getElementById('m-title').innerHTML = '📍 ' + ipq + inBadge(ip) + whereHtml(ip)
+    + ' <span class="cnt" style="font-weight:400;color:var(--faint)">이 IP 기록 ' + IPROWS.length + '건</span>';
+  var acts = '<div class="actions">'
+    + (isblk
+        ? '<button class="actbtn unblock" onclick="unblockIp(&#39;' + ipq + '&#39;)">✅ 차단 해제</button>'
+        : (local ? ''
+            : '<button class="actbtn block" onclick="doBlock(&#39;' + ipq + '&#39;,&#39;ip&#39;,0)">🚫 영구 차단</button>'
+              + '<button class="actbtn temp" onclick="doBlock(&#39;' + ipq + '&#39;,&#39;ip&#39;,600)">⏱️ 임시 10분</button>'))
+    + '<button class="actbtn evic" onclick="doEvidence(&#39;' + ipq + '&#39;)">💾 증거 저장</button>'
+    + '<button class="actbtn trust" onclick="doTrust(&#39;' + ipq + '&#39;)">🟢 오탐(신뢰)</button>'
+    + '<div class="ahint">' + (local
+        ? '사내·사설 주소예요. 오탐(신뢰)으로 두면 집계에서 빠져 숫자가 깔끔해져요.'
+        : '조치는 누르면 한 번 더 확인 · 되돌리기 가능') + '</div></div>';
+  if(!IPROWS.length){
+    document.getElementById('m-body').innerHTML = acts + '<div class="hempty">이 IP의 기록이 없어요(최근 삭제됐거나 신뢰 처리됨).</div>';
+    return;
+  }
+  document.getElementById('m-body').innerHTML = acts
+    + '<div class="hscroll"><table class="ltab"><thead><tr><th>날짜·시각</th><th>노린 경로</th><th>유형</th><th>상태</th></tr></thead><tbody>'
+    + IPROWS.map(function(e, i){
+        var cls = e.severity === '위험' ? 'alert' : 'watch';
+        return '<tr class="clk" onclick="openDetailEntry(IPROWS[' + i + '])"><td class="ip when">' + whenHtml(e) + '</td>'
+          + '<td class="path">' + esc(e.path) + '</td>'
+          + '<td><span class="kpill ' + cls + '"><span class="sdot"></span>' + esc(e.kind) + '</span></td>'
+          + '<td class="st">' + e.status + '</td></tr>';
+      }).join('') + '</tbody></table></div>';
+}
+function openDetail(i){ openDetailEntry(LAST[i]); }
+function openDetailEntry(e){
+  if(!e) return;
   HISTORY_OPEN = false; DELETED_OPEN = false; DETAIL = e;
   document.querySelector('#overlay .modal').classList.remove('wide');
   var sc = e.severity === '위험' ? 'danger' : 'warn';
@@ -3686,6 +3741,19 @@ def run_dashboard(a):
                 self._send(200, body, "application/json; charset=utf-8")
             elif self.path.startswith("/api/deleted"):
                 body = json.dumps(load_deleted(a.db), ensure_ascii=False).encode("utf-8")
+                self._send(200, body, "application/json; charset=utf-8")
+            elif self.path.startswith("/api/ip"):
+                q = urllib.parse.urlparse(self.path).query
+                ip = (urllib.parse.parse_qs(q).get("ip") or [""])[0]
+                rows = []
+                if a.db and os.path.exists(a.db) and ip:
+                    try:
+                        _c = open_db(a.db)
+                        rows = intrusions_by_ip(_c, ip)
+                        _c.close()
+                    except Exception:  # noqa: BLE001
+                        rows = []
+                body = json.dumps({"ip": ip, "rows": rows}, ensure_ascii=False).encode("utf-8")
                 self._send(200, body, "application/json; charset=utf-8")
             elif self.path == "/" or self.path.startswith("/?"):
                 self._send(200, page, "text/html; charset=utf-8")
