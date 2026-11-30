@@ -2256,7 +2256,7 @@ _DASHBOARD_HTML = """<!doctype html>
   @keyframes pulse { 0%{ box-shadow:0 0 0 0 rgba(46,160,67,.5); }
                      70%{ box-shadow:0 0 0 5px rgba(46,160,67,0); }
                      100%{ box-shadow:0 0 0 0 rgba(46,160,67,0); } }
-  .tiles { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; padding:20px; }
+  .tiles { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; padding:14px 20px; }
   @media (max-width:640px){ .tiles{ grid-template-columns:repeat(2,1fr); } }
   .tile { background:var(--panel); border:1px solid var(--border); border-top:3px solid var(--border2);
           border-radius:10px; padding:15px 16px; }
@@ -2505,13 +2505,13 @@ _DASHBOARD_HTML = """<!doctype html>
   :root[data-theme="light"] .where.k-scanner { color:#0969da; }
   :root[data-theme="light"] .where.k-isp     { color:#1b7c83; }
   .knote { color:var(--muted); font-size:12px; }
-  .hidenote { color:var(--muted); font-size:12.5px; margin:2px 0 0; padding:9px 13px;
+  .hidenote { color:var(--muted); font-size:12.5px; margin:8px 20px 0; padding:9px 13px;
               background:var(--panel); border:1px solid var(--border); border-radius:9px; }
   .hidenote:empty { display:none; }
-  .trendwrap { margin:0 0 14px; padding:13px 16px; background:var(--panel); border:1px solid var(--border); border-radius:11px; }
-  .trendwrap h3 { margin:0 0 10px; font-size:13px; color:var(--text); font-weight:700; }
+  .trendwrap { margin:8px 20px 4px; padding:10px 14px; background:var(--panel); border:1px solid var(--border); border-radius:10px; }
+  .trendwrap h3 { margin:0 0 8px; font-size:12px; color:var(--muted); font-weight:700; }
   .trendsub { color:var(--faint); font-weight:400; font-size:11px; letter-spacing:.02em; }
-  .trend { display:flex; align-items:flex-end; gap:3px; height:92px; }
+  .trend { display:flex; align-items:flex-end; gap:3px; height:52px; }
   .tbar { flex:1 1 0; display:flex; flex-direction:column; justify-content:flex-end; height:100%; min-width:0; }
   .tbarfill { width:100%; background:var(--accent); border-radius:3px 3px 0 0; transition:height .2s; }
   .tbarfill.peak { background:var(--danger); }
@@ -2519,7 +2519,7 @@ _DASHBOARD_HTML = """<!doctype html>
   .tbar .tlab { font-size:9px; color:var(--faint); text-align:center; margin-top:4px; height:12px; white-space:nowrap; overflow:hidden; }
   .kinddesc { color:var(--muted); font-size:12px; font-weight:400; margin-top:3px; line-height:1.5; max-width:560px; }
   /* 맨 위 신호등 — 초록=조치 필요 없음 / 빨강=확인 필요(사고 의심) / 주황=감시 이상 */
-  .lamp { margin:16px 20px 0; border-radius:12px; padding:12px 16px; border:1px solid var(--border2); background:var(--panel); }
+  .lamp { margin:14px 20px 0; border-radius:12px; padding:11px 16px; border:1px solid var(--border2); background:var(--panel); }
   .lamp:empty { display:none; }
   .lamp .lhead { display:flex; align-items:center; gap:10px; flex-wrap:wrap; font-size:14px; }
   .lamp .ldot { width:11px; height:11px; border-radius:50%; flex:none; }
@@ -2586,9 +2586,9 @@ _DASHBOARD_HTML = """<!doctype html>
       <div class="n" id="ipc">0</div><div class="l">공격 의심 IP <span class="more">보기 ›</span></div></div>
   </div>
 
-  <div id="trendwrap" class="trendwrap"><h3>📈 최근 24시간 공격 추이 <span class="trendsub">외부 · 1시간 단위</span></h3><div id="trend" class="trend"></div></div>
   <div id="toppanels" class="toppanels"></div>
   <div id="hidenote" class="hidenote"></div>
+  <div id="trendwrap" class="trendwrap"><h3>📈 최근 24시간 공격 추이 <span class="trendsub">외부 · 1시간 단위</span></h3><div id="trend" class="trend"></div></div>
   <div id="dist"></div>
   <div id="blocked"></div>
   <div id="trusted"></div>
