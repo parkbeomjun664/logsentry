@@ -2312,7 +2312,9 @@ _DASHBOARD_HTML = """<!doctype html>
   .modal .mh h3 { margin:0; font-size:19px; }
   .modal .mx { cursor:pointer; color:var(--muted); font-size:22px; background:none; border:none; }
   .modal .mb { padding:22px 26px 26px; }
-  .kv { display:grid; grid-template-columns:104px 1fr; gap:10px 16px; font-size:14px; margin-bottom:18px; align-items:baseline; }
+  .kv { display:grid; grid-template-columns:108px 1fr; column-gap:22px; font-size:14px; margin-bottom:18px; }
+  .kv .k, .kv .v { padding:10px 0; border-bottom:1px solid var(--rowline); }   /* 줄마다 구분선 */
+  .kv > div:nth-last-child(-n+2) { border-bottom:none; }                        /* 마지막 줄은 선 없음 */
   .kv .k { color:var(--muted); }
   .kv .v { word-break:break-all; }
   .rec { background:var(--inset); border:1px solid var(--border); border-radius:10px; padding:16px 18px; }
