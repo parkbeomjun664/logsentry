@@ -2479,6 +2479,7 @@ _DASHBOARD_HTML = """<!doctype html>
   :root[data-theme="light"] .where.k-scanner { color:#0969da; }
   :root[data-theme="light"] .where.k-isp     { color:#1b7c83; }
   .knote { color:var(--muted); font-size:12px; }
+  .kinddesc { color:var(--muted); font-size:12px; font-weight:400; margin-top:3px; line-height:1.5; max-width:560px; }
   /* 맨 위 신호등 — 초록=조치 필요 없음 / 빨강=확인 필요(사고 의심) / 주황=감시 이상 */
   .lamp { margin:16px 20px 0; border-radius:12px; padding:12px 16px; border:1px solid var(--border2); background:var(--panel); }
   .lamp:empty { display:none; }
@@ -3292,6 +3293,16 @@ function renderHistory(){
   document.getElementById('m-body').innerHTML = out;
 }
 
+// 유형별 '이게 어떤 공격인지' 쉬운 한 줄 설명 (처음 보는 사람도 알게)
+var KIND_DESC = {
+  '탐침경로': '.env·관리자 페이지처럼 숨은 주소를 콕 집어 찔러본 거예요. 뭔가 열려 있나 떠보는 전형적인 스캔이에요.',
+  '인증거부': '로그인이나 권한이 필요한 곳에 들어가려다 거부당한 거예요. 같은 IP가 반복하면 비밀번호 추측(무차별 대입)일 수 있어요.',
+  '의심 헤더': '프레임워크 취약점을 노리는 특수한 요청(헤더)이에요. 서버에서 코드를 몰래 실행시키려는 위험한 유형이에요.',
+  '비표준 메서드': '정상 브라우저는 안 쓰는 이상한 방식(HTTP 메서드)으로 서버 종류를 떠본 거예요.',
+  '권한 밖 경로': '로그인도 안 한 채 보호된 주소들을 둘러본 거예요. 뭐가 있는지 미리 정찰하는 단계예요.',
+  '없는 주소': '존재하지도 않는 주소들을 마구 두드려 본 거예요. 서버 구조를 떠보는 초기 정찰이에요.',
+  '도구 접근': '사람이 아니라 자동 공격 도구(스캐너)로 접근한 흔적이에요(도구 지문이 드러남).'
+};
 // Top IP(또는 목록)에서 한 IP를 클릭 → 그 IP 기록만 모아 보기 + 바로 조치 (타임라인에 없어도 DB에서 꺼냄)
 var IPROWS = [];
 function openIpTimeline(ip){
@@ -3351,7 +3362,8 @@ function openDetailEntry(e){
     +   ipDetailRows(e.ip)
     +   '<div class="k">노린 경로</div><div class="v path">' + esc(e.method) + ' ' + esc(e.path) + '</div>'
     +   '<div class="k">상태코드</div><div class="v">' + e.status + '</div>'
-    +   '<div class="k">유형</div><div class="v">' + esc(e.kind) + '</div>'
+    +   '<div class="k">유형</div><div class="v">' + esc(e.kind)
+    +     (KIND_DESC[e.kind] ? '<div class="kinddesc">' + esc(KIND_DESC[e.kind]) + '</div>' : '') + '</div>'
     +   '<div class="k">도구 지문</div><div class="v ip">' + esc(e.ua || '-') + '</div>'
     +   '</div>'
     + '<div class="rec">'
