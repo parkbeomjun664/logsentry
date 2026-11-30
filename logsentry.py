@@ -3377,8 +3377,6 @@ function openDetailEntry(e){
     +   '<h4>🤖 대응 추천 <span class="rtag">규칙 기반 · 참고용</span></h4>'
     +   (rec.headline ? '<div class="rhead">' + esc(rec.headline) + '</div>' : '')
     +   '<ul>' + acts + '</ul>'
-    +   (rec.caution ? '<div class="caution">⚠ ' + esc(rec.caution) + '</div>' : '')
-    +   '<div class="recnote">※ 참고용이에요 — 확정 판단이 아니니, 차단하기 전에 로그를 직접 확인하세요.</div>'
     + '</div>'
     + '<div class="actions">'
     +   '<div class="actrow"><span class="actlbl">차단</span>'
