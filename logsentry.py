@@ -2553,14 +2553,20 @@ _DASHBOARD_HTML = """<!doctype html>
   .tsec { margin-bottom:22px; }
   .tsec h4 { margin:0 0 10px; font-size:14px; color:var(--text); font-weight:700; }
   .tssub { color:var(--faint); font-weight:400; font-size:11.5px; margin-left:4px; }
-  .tsec .trend { height:92px; }
-  .kindbars { display:flex; flex-direction:column; gap:9px; }
-  .kbrow { display:flex; align-items:center; gap:12px; font-size:13px; }
-  .kblab { width:92px; flex:none; color:var(--text); }
-  .kbtrack { flex:1 1 0; height:16px; background:var(--inset); border:1px solid var(--rowline); border-radius:5px; overflow:hidden; }
-  .kbfill { display:block; height:100%; background:var(--accent); border-radius:5px 0 0 5px; }
-  .kbfill.danger { background:var(--danger); }
-  .kbval { width:44px; flex:none; text-align:right; color:var(--muted); font-variant-numeric:tabular-nums; }
+  .tsec .trend { height:96px; padding:0; background:var(--inset); border:1px solid var(--rowline); border-radius:8px; }
+  .lchart { display:block; }
+  .lchart .larea { fill:var(--accent); opacity:.14; }
+  .lchart .lline { fill:none; stroke:var(--accent); stroke-width:2; stroke-linejoin:round; stroke-linecap:round; }
+  .lchart .ld { fill:var(--accent); stroke:var(--inset); stroke-width:1.5; }
+  .lchart .ld.pk { r:5; stroke:var(--panel); stroke-width:2; }
+  .lchart .lpk { fill:var(--text); font-size:11px; font-weight:700; }
+  .kindbars { display:flex; flex-direction:column; gap:10px; }
+  .kbrow { display:flex; align-items:center; gap:13px; font-size:13px; }
+  .kblab { width:96px; flex:none; color:var(--text); text-align:right; }
+  .kbtrack { flex:1 1 0; height:14px; background:var(--inset); border-radius:7px; overflow:hidden; }
+  .kbfill { display:block; height:100%; background:linear-gradient(90deg, #58a6ff, #4b93ec); border-radius:7px; min-width:4px; }
+  :root[data-theme="light"] .kbfill { background:linear-gradient(90deg, #0969da, #3b86e0); }
+  .kbval { width:46px; flex:none; text-align:right; color:var(--muted); font-variant-numeric:tabular-nums; font-weight:600; }
   .kinddesc { color:var(--muted); font-size:12px; font-weight:400; margin-top:3px; line-height:1.5; max-width:560px; }
   /* 맨 위 신호등 — 초록=조치 필요 없음 / 빨강=확인 필요(사고 의심) / 주황=감시 이상 */
   .lamp { margin:14px 20px 0; border-radius:12px; padding:11px 16px; border:1px solid var(--border2); background:var(--panel); }
@@ -2749,35 +2755,44 @@ function render(d){
 }
 
 // Top 패널 — 가장 많이 공격한 IP·경로(막대 길이=횟수). 클릭하면 그 값으로 검색.
-// 세로 막대 그래프 공통(추이 현황 화면). bars=[{label,count,hour}]
-function renderBars(barsEl, axisEl, bars, every){
-  if(!barsEl){ return; }
-  if(!bars || !bars.length){ barsEl.innerHTML = '<div class="pempty">데이터 없음</div>'; if(axisEl){ axisEl.innerHTML=''; } return; }
+// 시계열 라인 차트(area+line+점) — 추이 현황 화면. data=[{label,count,hour}]
+// 왜곡을 막으려고 실제 그려질 폭(clientWidth)을 좌표로 쓴다(모달이라 폭 고정).
+function renderLine(host, axisEl, data, every){
+  if(!host){ return; }
+  if(!data || !data.length){ host.innerHTML = '<div class="pempty">데이터 없음</div>'; if(axisEl){ axisEl.innerHTML=''; } return; }
+  var n = data.length, W = Math.max(host.clientWidth || 820, 200), H = host.clientHeight || 96;
+  var padX = 14, padT = 18, padB = 10, plotH = H - padT - padB;
   var max = 1, i;
-  for(i = 0; i < bars.length; i++){ if(bars[i].count > max){ max = bars[i].count; } }
-  var smax = Math.sqrt(max);
-  barsEl.innerHTML = bars.map(function(t){
-    var isPeak = (t.count === max && max > 1);
-    var h = t.count ? Math.max(Math.round(Math.sqrt(t.count) / smax * 100), 12) : 0;   // 제곱근 스케일
-    var bar = t.count
-      ? '<div class="tbarfill' + (isPeak ? ' peak' : '') + '" style="height:' + h + '%">'
-        + (isPeak ? '<span class="tpk">' + t.count + '</span>' : '') + '</div>'
-      : '';
-    return '<div class="tbar" title="' + esc(t.hour) + ' · ' + t.count + '건">' + bar + '</div>';
+  for(i = 0; i < n; i++){ if(data[i].count > max){ max = data[i].count; } }
+  var smax = Math.sqrt(max), step = n > 1 ? (W - padX * 2) / (n - 1) : 0;
+  var pts = data.map(function(t, i){
+    var x = padX + i * step;
+    var y = H - padB - (t.count ? Math.sqrt(t.count) / smax : 0) * plotH;   // 제곱근 스케일
+    return {x: x, y: y, t: t};
+  });
+  var line = pts.map(function(p, i){ return (i ? 'L' : 'M') + p.x.toFixed(1) + ' ' + p.y.toFixed(1); }).join(' ');
+  var area = line + ' L' + pts[n - 1].x.toFixed(1) + ' ' + (H - padB) + ' L' + pts[0].x.toFixed(1) + ' ' + (H - padB) + ' Z';
+  var dots = pts.map(function(p){
+    if(!p.t.count){ return ''; }
+    var pk = (p.t.count === max && max > 1);
+    return '<circle cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="' + (pk ? 5 : 3.5) + '" class="ld' + (pk ? ' pk' : '') + '"><title>' + esc(p.t.hour) + ' · ' + p.t.count + '건</title></circle>'
+      + (pk ? '<text x="' + p.x.toFixed(1) + '" y="' + (p.y - 10).toFixed(1) + '" class="lpk" text-anchor="middle">' + p.t.count + '</text>' : '');
   }).join('');
-  if(axisEl){ axisEl.innerHTML = bars.map(function(t, i){
+  host.innerHTML = '<svg class="lchart" viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="' + H + '">'
+    + '<path class="larea" d="' + area + '"/>'
+    + '<path class="lline" d="' + line + '"/>' + dots + '</svg>';
+  if(axisEl){ axisEl.innerHTML = data.map(function(t, i){
     return '<span>' + (i % (every || 3) === 0 ? esc(t.label) : '') + '</span>'; }).join(''); }
 }
-// 유형별 가로 막대
+// 유형별 가로 막대 — 단일 색(건수 크기)
 function renderKindBars(el, kinds){
   if(!el){ return; }
   if(!kinds || !kinds.length){ el.innerHTML = '<div class="pempty">데이터 없음</div>'; return; }
   var max = kinds[0].count || 1;
   el.innerHTML = kinds.map(function(k){
-    var w = Math.max(Math.round(k.count / max * 100), 4);
-    var cls = (k.kind === '탐침경로' || k.kind === '인증거부' || k.kind === '의심 헤더') ? ' danger' : '';
-    return '<div class="kbrow"><span class="kblab">' + esc(k.kind) + '</span>'
-      + '<span class="kbtrack"><span class="kbfill' + cls + '" style="width:' + w + '%"></span></span>'
+    var w = Math.max(Math.round(k.count / max * 100), 3);
+    return '<div class="kbrow" title="' + esc(k.kind) + ' · ' + k.count + '건"><span class="kblab">' + esc(k.kind) + '</span>'
+      + '<span class="kbtrack"><span class="kbfill" style="width:' + w + '%"></span></span>'
       + '<span class="kbval">' + k.count + '</span></div>';
   }).join('');
 }
@@ -2796,8 +2811,8 @@ function openTrends(){
 }
 function renderTrendsBody(){
   if(!DASH){ return; }
-  renderBars(document.getElementById('t24'), document.getElementById('t24ax'), DASH.trend, 3);
-  renderBars(document.getElementById('t7'), document.getElementById('t7ax'), DASH.trend7, 1);
+  renderLine(document.getElementById('t24'), document.getElementById('t24ax'), DASH.trend, 3);
+  renderLine(document.getElementById('t7'), document.getElementById('t7ax'), DASH.trend7, 1);
   renderKindBars(document.getElementById('tkind'), DASH.kind_counts);
 }
 function renderTop(d){
