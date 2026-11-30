@@ -2508,15 +2508,19 @@ _DASHBOARD_HTML = """<!doctype html>
   .hidenote { color:var(--muted); font-size:12.5px; margin:8px 20px 0; padding:9px 13px;
               background:var(--panel); border:1px solid var(--border); border-radius:9px; }
   .hidenote:empty { display:none; }
-  .trendwrap { margin:8px 20px 4px; padding:10px 14px; background:var(--panel); border:1px solid var(--border); border-radius:10px; }
-  .trendwrap h3 { margin:0 0 8px; font-size:12px; color:var(--muted); font-weight:700; }
+  .trendwrap { margin:8px 20px 12px; padding:11px 15px 9px; background:var(--panel); border:1px solid var(--border); border-radius:10px; }
+  .trendwrap h3 { margin:0 0 9px; font-size:12px; color:var(--muted); font-weight:700; }
   .trendsub { color:var(--faint); font-weight:400; font-size:11px; letter-spacing:.02em; }
-  .trend { display:flex; align-items:flex-end; gap:3px; height:52px; }
-  .tbar { flex:1 1 0; display:flex; flex-direction:column; justify-content:flex-end; height:100%; min-width:0; }
-  .tbarfill { width:100%; background:var(--accent); border-radius:3px 3px 0 0; transition:height .2s; }
-  .tbarfill.peak { background:var(--danger); }
-  .tbarfill.zero { background:var(--rowline); height:3px; border-radius:3px; }
-  .tbar .tlab { font-size:9px; color:var(--faint); text-align:center; margin-top:4px; height:12px; white-space:nowrap; overflow:hidden; }
+  .trend { display:flex; align-items:flex-end; gap:4px; height:64px;
+           background:var(--inset); border:1px solid var(--rowline); border-radius:8px; padding:14px 8px 6px; }
+  .tbar { flex:1 1 0; display:flex; align-items:flex-end; height:100%; min-width:0; position:relative; }
+  .tbarfill { width:100%; background:linear-gradient(180deg, #58a6ff, #3b7fd4); border-radius:3px 3px 0 0;
+              transition:height .25s; }
+  .tbarfill.peak { background:linear-gradient(180deg, #ff6b63, var(--danger)); }
+  .tbarfill .tpk { position:absolute; top:-13px; left:0; right:0; text-align:center; font-size:10px;
+                   font-weight:700; color:var(--danger); }
+  .trendaxis { display:flex; gap:4px; margin-top:5px; padding:0 8px; }
+  .trendaxis span { flex:1 1 0; font-size:9px; color:var(--faint); text-align:center; white-space:nowrap; overflow:hidden; }
   .kinddesc { color:var(--muted); font-size:12px; font-weight:400; margin-top:3px; line-height:1.5; max-width:560px; }
   /* 맨 위 신호등 — 초록=조치 필요 없음 / 빨강=확인 필요(사고 의심) / 주황=감시 이상 */
   .lamp { margin:14px 20px 0; border-radius:12px; padding:11px 16px; border:1px solid var(--border2); background:var(--panel); }
@@ -2588,7 +2592,7 @@ _DASHBOARD_HTML = """<!doctype html>
 
   <div id="toppanels" class="toppanels"></div>
   <div id="hidenote" class="hidenote"></div>
-  <div id="trendwrap" class="trendwrap"><h3>📈 최근 24시간 공격 추이 <span class="trendsub">외부 · 1시간 단위</span></h3><div id="trend" class="trend"></div></div>
+  <div id="trendwrap" class="trendwrap"><h3>📈 최근 24시간 공격 추이 <span class="trendsub">외부 · 1시간 단위</span></h3><div id="trend" class="trend"></div><div id="trendaxis" class="trendaxis"></div></div>
   <div id="dist"></div>
   <div id="blocked"></div>
   <div id="trusted"></div>
@@ -2706,15 +2710,22 @@ function render(d){
 function renderTrend(trend){
   var el = document.getElementById('trend'); if(!el){ return; }
   if(!trend.length){ el.innerHTML = '<div class="pempty">데이터 없음</div>'; return; }
-  var max = 1, i;
-  for(i = 0; i < trend.length; i++){ if(trend[i].count > max){ max = trend[i].count; } }
-  el.innerHTML = trend.map(function(t, i){
-    var h = Math.round(t.count / max * 100);
-    var cls = (t.count === max && max > 1) ? ' peak' : (t.count ? '' : ' zero');
-    return '<div class="tbar" title="' + esc(t.hour) + ' · ' + t.count + '건">'
-      + '<div class="tbarfill' + cls + '" style="height:' + (t.count ? Math.max(h, 6) : 2) + '%"></div>'
-      + '<div class="tlab">' + (i % 3 === 0 ? esc(t.label) : '') + '</div></div>';
+  var max = 1, total = 0, i;
+  for(i = 0; i < trend.length; i++){ if(trend[i].count > max){ max = trend[i].count; } total += trend[i].count; }
+  var smax = Math.sqrt(max);
+  el.innerHTML = trend.map(function(t){
+    var isPeak = (t.count === max && max > 1);
+    // 제곱근 스케일 — 피크가 압도적일 때도 작은 값이 보이게
+    var h = t.count ? Math.max(Math.round(Math.sqrt(t.count) / smax * 100), 12) : 0;
+    var bar = t.count
+      ? '<div class="tbarfill' + (isPeak ? ' peak' : '') + '" style="height:' + h + '%">'
+        + (isPeak ? '<span class="tpk">' + t.count + '</span>' : '') + '</div>'
+      : '';   // 0건은 막대 없음(조용한 시간)
+    return '<div class="tbar" title="' + esc(t.hour) + ' · ' + t.count + '건">' + bar + '</div>';
   }).join('');
+  var ax = document.getElementById('trendaxis');
+  if(ax){ ax.innerHTML = trend.map(function(t, i){
+    return '<span>' + (i % 3 === 0 ? esc(t.label) : '') + '</span>'; }).join(''); }
 }
 function renderTop(d){
   var ips = d.top_ips || [], paths = d.top_paths || [];
