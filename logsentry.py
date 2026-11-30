@@ -1869,6 +1869,34 @@ def hourly_trend(events, hours=24, now=None):
     return out
 
 
+def daily_trend(events, days=7, now=None):
+    """최근 N일을 하루 단위로 공격 수 집계 — 추이 화면용."""
+    now = now or datetime.now()
+    base = now.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+    counts = {}
+    for e in events or []:
+        ts = e.get("ts")
+        if not ts or not _is_suspicious(e) or any(e["path"].startswith(s) for s in _SKIP):
+            continue
+        d = ts.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+        counts[d] = counts.get(d, 0) + 1
+    out = []
+    for i in range(days - 1, -1, -1):
+        d = base - timedelta(days=i)
+        out.append({"label": d.strftime("%m/%d"), "hour": d.strftime("%Y-%m-%d"), "count": counts.get(d, 0)})
+    return out
+
+
+def kind_counts(events):
+    """유형별 공격 수(많은 순) — 추이 화면의 유형 분포 막대용."""
+    c = Counter()
+    for e in events or []:
+        if not _is_suspicious(e) or any(e["path"].startswith(s) for s in _SKIP):
+            continue
+        c[_event_kind(e)] += 1
+    return [{"kind": k, "count": v} for k, v in c.most_common()]
+
+
 # ──────────────────────────────────────────────────────────────────────────
 # 알림 · 매일 요약 · 감시 상태 — "화면을 안 봐도 안심할 수 있게"
 #   · 즉시 알림: 사고 의심('뚫렸나?'), 사이트 응답 없음/복구, 로그 멈춤
@@ -2521,6 +2549,18 @@ _DASHBOARD_HTML = """<!doctype html>
                    font-weight:700; color:var(--danger); }
   .trendaxis { display:flex; gap:4px; margin-top:5px; padding:0 8px; }
   .trendaxis span { flex:1 1 0; font-size:9px; color:var(--faint); text-align:center; white-space:nowrap; overflow:hidden; }
+  /* 공격 추이 현황 화면 */
+  .tsec { margin-bottom:22px; }
+  .tsec h4 { margin:0 0 10px; font-size:14px; color:var(--text); font-weight:700; }
+  .tssub { color:var(--faint); font-weight:400; font-size:11.5px; margin-left:4px; }
+  .tsec .trend { height:92px; }
+  .kindbars { display:flex; flex-direction:column; gap:9px; }
+  .kbrow { display:flex; align-items:center; gap:12px; font-size:13px; }
+  .kblab { width:92px; flex:none; color:var(--text); }
+  .kbtrack { flex:1 1 0; height:16px; background:var(--inset); border:1px solid var(--rowline); border-radius:5px; overflow:hidden; }
+  .kbfill { display:block; height:100%; background:var(--accent); border-radius:5px 0 0 5px; }
+  .kbfill.danger { background:var(--danger); }
+  .kbval { width:44px; flex:none; text-align:right; color:var(--muted); font-variant-numeric:tabular-nums; }
   .kinddesc { color:var(--muted); font-size:12px; font-weight:400; margin-top:3px; line-height:1.5; max-width:560px; }
   /* 맨 위 신호등 — 초록=조치 필요 없음 / 빨강=확인 필요(사고 의심) / 주황=감시 이상 */
   .lamp { margin:14px 20px 0; border-radius:12px; padding:11px 16px; border:1px solid var(--border2); background:var(--panel); }
@@ -2569,6 +2609,7 @@ _DASHBOARD_HTML = """<!doctype html>
   <header>
     <h1>__LS_LOGO__ <span>__LS_BRAND__ — 실시간 침입 감시</span></h1>
     <div class="hr">
+      <button class="tbtn" onclick="openTrends()">📈 추이 현황</button>
       <button class="tbtn" onclick="openHistory()">📋 조치 기록</button>
       <button class="tbtn" onclick="openDeleted()">🗑 삭제함</button>
       <button id="pauseBtn" class="tbtn" onclick="togglePause()">⏸ 일시정지</button>
@@ -2592,7 +2633,6 @@ _DASHBOARD_HTML = """<!doctype html>
 
   <div id="toppanels" class="toppanels"></div>
   <div id="hidenote" class="hidenote"></div>
-  <div id="trendwrap" class="trendwrap"><h3>📈 최근 24시간 공격 추이 <span class="trendsub">외부 · 1시간 단위</span></h3><div id="trend" class="trend"></div><div id="trendaxis" class="trendaxis"></div></div>
   <div id="dist"></div>
   <div id="blocked"></div>
   <div id="trusted"></div>
@@ -2674,17 +2714,19 @@ var PAUSED = false;     // 자동 새로고침 일시정지
 var ALERTS = [];        // IP별 탐지 결과(단계·점수·이유) — 위 숫자 칸 클릭 시 목록
 var LISTROWS = [];      // 지금 띄운 IP 목록(버튼은 인덱스로 참조 — 문자열을 onclick 에 넣지 않음)
 var HISTORY_OPEN = false, HIST = null, HFILTER = 0;
+var DASH = null;                 // 최신 상황판 자료(추이 현황 화면용)
 var DETAIL = null;                 // 지금 상세창에 띄운 공격 한 건(삭제에 사용)
 var DELETED_OPEN = false, DELROWS = [];   // 삭제함 화면 상태
 
 function render(d){
+  DASH = d;                                          // 추이 현황 화면이 쓰는 최신 자료
+  if(TRENDS_OPEN){ renderTrendsBody(); }             // 추이 화면이 열려 있으면 실시간 갱신
   document.getElementById('attempt').textContent = d.attempt_count;
   document.getElementById('warn').textContent    = d.watch_count;
   document.getElementById('danger').textContent  = d.alert_count;
   document.getElementById('ipc').textContent     = d.ip_count;
 
   var dist = d.dist || [];
-  renderTrend(d.trend || []);
   var hi = d.hidden_internal || {};
   document.getElementById('hidenote').innerHTML = (hi.reqs ?
     '🏠 사내 트래픽 ' + hi.reqs + '건(IP ' + hi.ips + '개)은 집계에서 제외했어요 — 공유기를 거친 직원·테스트예요. (설정 show_internal 로 포함 가능)' : '');
@@ -2707,25 +2749,56 @@ function render(d){
 }
 
 // Top 패널 — 가장 많이 공격한 IP·경로(막대 길이=횟수). 클릭하면 그 값으로 검색.
-function renderTrend(trend){
-  var el = document.getElementById('trend'); if(!el){ return; }
-  if(!trend.length){ el.innerHTML = '<div class="pempty">데이터 없음</div>'; return; }
-  var max = 1, total = 0, i;
-  for(i = 0; i < trend.length; i++){ if(trend[i].count > max){ max = trend[i].count; } total += trend[i].count; }
+// 세로 막대 그래프 공통(추이 현황 화면). bars=[{label,count,hour}]
+function renderBars(barsEl, axisEl, bars, every){
+  if(!barsEl){ return; }
+  if(!bars || !bars.length){ barsEl.innerHTML = '<div class="pempty">데이터 없음</div>'; if(axisEl){ axisEl.innerHTML=''; } return; }
+  var max = 1, i;
+  for(i = 0; i < bars.length; i++){ if(bars[i].count > max){ max = bars[i].count; } }
   var smax = Math.sqrt(max);
-  el.innerHTML = trend.map(function(t){
+  barsEl.innerHTML = bars.map(function(t){
     var isPeak = (t.count === max && max > 1);
-    // 제곱근 스케일 — 피크가 압도적일 때도 작은 값이 보이게
-    var h = t.count ? Math.max(Math.round(Math.sqrt(t.count) / smax * 100), 12) : 0;
+    var h = t.count ? Math.max(Math.round(Math.sqrt(t.count) / smax * 100), 12) : 0;   // 제곱근 스케일
     var bar = t.count
       ? '<div class="tbarfill' + (isPeak ? ' peak' : '') + '" style="height:' + h + '%">'
         + (isPeak ? '<span class="tpk">' + t.count + '</span>' : '') + '</div>'
-      : '';   // 0건은 막대 없음(조용한 시간)
+      : '';
     return '<div class="tbar" title="' + esc(t.hour) + ' · ' + t.count + '건">' + bar + '</div>';
   }).join('');
-  var ax = document.getElementById('trendaxis');
-  if(ax){ ax.innerHTML = trend.map(function(t, i){
-    return '<span>' + (i % 3 === 0 ? esc(t.label) : '') + '</span>'; }).join(''); }
+  if(axisEl){ axisEl.innerHTML = bars.map(function(t, i){
+    return '<span>' + (i % (every || 3) === 0 ? esc(t.label) : '') + '</span>'; }).join(''); }
+}
+// 유형별 가로 막대
+function renderKindBars(el, kinds){
+  if(!el){ return; }
+  if(!kinds || !kinds.length){ el.innerHTML = '<div class="pempty">데이터 없음</div>'; return; }
+  var max = kinds[0].count || 1;
+  el.innerHTML = kinds.map(function(k){
+    var w = Math.max(Math.round(k.count / max * 100), 4);
+    var cls = (k.kind === '탐침경로' || k.kind === '인증거부' || k.kind === '의심 헤더') ? ' danger' : '';
+    return '<div class="kbrow"><span class="kblab">' + esc(k.kind) + '</span>'
+      + '<span class="kbtrack"><span class="kbfill' + cls + '" style="width:' + w + '%"></span></span>'
+      + '<span class="kbval">' + k.count + '</span></div>';
+  }).join('');
+}
+// 공격 추이 현황 — 그래프만 모은 별도 화면
+var TRENDS_OPEN = false;
+function openTrends(){
+  TRENDS_OPEN = true; HISTORY_OPEN = false; DELETED_OPEN = false;
+  showModal('📈 공격 추이 현황 <span class="rtag">외부 공격 기준 · 사내 제외</span>',
+    '<div class="tsec"><h4>최근 24시간 <span class="tssub">1시간 단위</span></h4>'
+    + '<div id="t24" class="trend"></div><div id="t24ax" class="trendaxis"></div></div>'
+    + '<div class="tsec"><h4>최근 7일 <span class="tssub">하루 단위</span></h4>'
+    + '<div id="t7" class="trend"></div><div id="t7ax" class="trendaxis"></div></div>'
+    + '<div class="tsec"><h4>유형별 분포 <span class="tssub">무엇으로 들어오나</span></h4>'
+    + '<div id="tkind" class="kindbars"></div></div>', true);
+  renderTrendsBody();
+}
+function renderTrendsBody(){
+  if(!DASH){ return; }
+  renderBars(document.getElementById('t24'), document.getElementById('t24ax'), DASH.trend, 3);
+  renderBars(document.getElementById('t7'), document.getElementById('t7ax'), DASH.trend7, 1);
+  renderKindBars(document.getElementById('tkind'), DASH.kind_counts);
 }
 function renderTop(d){
   var ips = d.top_ips || [], paths = d.top_paths || [];
@@ -3457,7 +3530,7 @@ function openDetailEntry(e){
     + '</div>';
   document.getElementById('overlay').classList.add('on');
 }
-function closeDetail(){ HISTORY_OPEN = false; DELETED_OPEN = false; document.getElementById('overlay').classList.remove('on'); }
+function closeDetail(){ HISTORY_OPEN = false; DELETED_OPEN = false; TRENDS_OPEN = false; document.getElementById('overlay').classList.remove('on'); }
 
 // 공격 내역 삭제(소프트) — 상세창의 '기록 삭제' 버튼. DETAIL(지금 띄운 한 건)을 쓴다.
 function doDeleteLog(){
@@ -3641,7 +3714,9 @@ def run_dashboard(a):
                     timeline = build_timeline(events, 60)     # DB 없으면 현재 로그에서(이미 외부만)
                 payload = build_dashboard_payload(results, dist, timeline)
                 payload["hidden_internal"] = hidden_internal
-                payload["trend"] = hourly_trend(events)   # 최근 24시간 시간대별(외부)
+                payload["trend"] = hourly_trend(events)     # 최근 24시간 시간대별(외부)
+                payload["trend7"] = daily_trend(events)      # 최근 7일 일별
+                payload["kind_counts"] = kind_counts(events) # 유형별 분포
                 # '뚫렸나?' — 실제 사고일 수 있는 것만(출처 정보가 오면 다음 차례에 다시 판단)
                 with lock:
                     ipcache = dict(state["ipinfo"])

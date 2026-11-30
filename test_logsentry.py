@@ -19,7 +19,7 @@ from logsentry import (LoginTracker, _block_refusal, _host_ok, _post_allowed, _i
                        analyze_logins, block_ip, build_dashboard_payload,
                        build_timeline, detect_distributed, export_evidence,
                        delete_logs, delete_many, edge_blocked, load_config, load_deleted, load_history, load_trusted, purge_logs, restore_logs, open_db, parse_line,
-                       recent_intrusions, intrusions_by_ip, hourly_trend, today_summary, recommend, is_tool, send_webhook, store_events,
+                       recent_intrusions, intrusions_by_ip, hourly_trend, daily_trend, kind_counts, today_summary, recommend, is_tool, send_webhook, store_events,
                        trust_ip, unblock_ip, untrust_ip)
 
 # 기본 문턱(main 의 기본값과 같게)
@@ -1532,6 +1532,31 @@ class TestTrendAndInternal(unittest.TestCase):
         # _SKIP 경로는 추이에서도 빠짐
         t2 = hourly_trend([ev(0, path="/health")], now=now)
         self.assertEqual(sum(x["count"] for x in t2), 0)
+
+    def test_daily_trend(self):
+        now = datetime(2026, 11, 30, 12, 0, 0)
+        def ev(dago, path="/x"):
+            return {"ts": now - timedelta(days=dago, hours=2), "ip": "8.8.8.8",
+                    "path": path, "status": 404, "method": "GET", "ua": "zgrab"}
+        t = daily_trend([ev(0), ev(0), ev(3), ev(6), ev(8)], now=now)   # 8일 전은 7칸 밖
+        self.assertEqual(len(t), 7)
+        self.assertEqual(sum(x["count"] for x in t), 4)
+        self.assertEqual(t[-1]["count"], 2)                 # 오늘
+        self.assertEqual(t[-1]["label"], "11/30")
+
+    def test_kind_counts(self):
+        import logsentry as L
+        before = L._AUTH_PATHS; L._AUTH_PATHS = ()
+        try:
+            def ev(path, st=404, ua="zgrab"):
+                return {"ts": datetime.now(), "ip": "8.8.8.8", "path": path, "status": st, "method": "GET", "ua": ua}
+            k = kind_counts([ev("/.env"), ev("/.git"), ev("/nothing"), ev("/also-nothing")])
+            d = dict((x["kind"], x["count"]) for x in k)
+            self.assertEqual(d.get("탐침경로"), 2)
+            self.assertEqual(d.get("없는 주소"), 2)
+            self.assertEqual(k[0]["count"] >= k[-1]["count"], True)   # 많은 순
+        finally:
+            L._AUTH_PATHS = before
 
     def test_show_internal_config(self):
         fd, p = tempfile.mkstemp(suffix=".json"); os.close(fd)
