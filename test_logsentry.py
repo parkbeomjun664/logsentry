@@ -19,7 +19,7 @@ from logsentry import (LoginTracker, _block_refusal, _host_ok, _post_allowed, _i
                        analyze_logins, block_ip, build_dashboard_payload,
                        build_timeline, detect_distributed, export_evidence,
                        delete_logs, delete_many, edge_blocked, load_config, load_deleted, load_history, load_trusted, purge_logs, restore_logs, open_db, parse_line,
-                       recent_intrusions, intrusions_by_ip, recommend, is_tool, send_webhook, store_events,
+                       recent_intrusions, intrusions_by_ip, hourly_trend, today_summary, recommend, is_tool, send_webhook, store_events,
                        trust_ip, unblock_ip, untrust_ip)
 
 # 기본 문턱(main 의 기본값과 같게)
@@ -1514,6 +1514,43 @@ class TestIntrusionsByIp(unittest.TestCase):
             conn.close()
         finally:
             os.remove(p)
+
+class TestTrendAndInternal(unittest.TestCase):
+    """[v3.16] 24시간 추이 그래프 · 사내 제외 설정."""
+
+    def test_hourly_trend(self):
+        now = datetime(2026, 11, 30, 10, 30, 0)
+        def ev(hago, st=404, path="/x"):
+            return {"ts": now - timedelta(hours=hago, minutes=5), "ip": "8.8.8.8",
+                    "path": path, "status": st, "method": "GET", "ua": "curl"}
+        t = hourly_trend([ev(0), ev(0), ev(1), ev(23), ev(30)], now=now)   # 30h 전은 24칸 밖 → 빠짐
+        self.assertEqual(len(t), 24)
+        self.assertEqual(sum(x["count"] for x in t), 4)
+        self.assertEqual(t[-1]["count"], 2)                 # 마지막 칸 = 지금 시각대
+        self.assertEqual(t[-1]["label"], "10")
+        self.assertEqual(t[0]["count"], 1)                  # 23시간 전
+        # _SKIP 경로는 추이에서도 빠짐
+        t2 = hourly_trend([ev(0, path="/health")], now=now)
+        self.assertEqual(sum(x["count"] for x in t2), 0)
+
+    def test_show_internal_config(self):
+        fd, p = tempfile.mkstemp(suffix=".json"); os.close(fd)
+        before = logsentry._SHOW_INTERNAL
+        try:
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump({"show_internal": True}, f)
+            load_config(p)
+            self.assertTrue(logsentry._SHOW_INTERNAL)
+        finally:
+            logsentry._SHOW_INTERNAL = before
+            os.remove(p)
+
+    def test_internal_helper(self):
+        self.assertTrue(logsentry._is_internal("192.168.10.1"))
+        self.assertTrue(logsentry._is_internal("10.0.0.5"))
+        self.assertTrue(logsentry._is_internal("127.0.0.1"))
+        self.assertFalse(logsentry._is_internal("27.100.38.10"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

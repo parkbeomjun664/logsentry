@@ -75,6 +75,9 @@ _BRAND = "LogSentry"
 _BRAND_LOGO = ""
 # 공격 IP 출처 조회(RDAP·역방향 이름) — 외부로 IP 를 묻는 기능이라 설정 "ip_lookup": true 일 때만 켠다
 _IP_LOOKUP = False
+# 사내·사설 IP(공유기 헤어핀으로 직원·테스트가 한 주소로 뭉쳐 보임)는 기본으로 집계에서 뺀다.
+# 설정 "show_internal": true 면 포함. 흔적은 그대로 DB 에 저장되므로 IP 클릭으로는 볼 수 있다.
+_SHOW_INTERNAL = False
 # 신뢰 IP(회사·사내 공유 IP 등) — 경보에서 제외해 오탐을 줄인다. "192.168.10.0/24" 같은 대역도 된다.
 # ⚠ 통신사(LTE) IP 는 여러 사람이 함께 쓰므로 넣지 말 것.
 _TRUSTED_IPS = ()
@@ -98,7 +101,7 @@ def load_config(path):
     코드를 고치지 않고 회사마다 탐침 경로·도구 지문·신뢰 IP·문턱을 바꾸게 한다.
     파일이 없거나 읽기 실패하면 조용히 기본값을 쓴다(도구가 멈추지 않게).
     """
-    global _TOOL_UA, _PROBE_PATHS, _SKIP, _TRUSTED_IPS, _AUTH_STATUSES, _AUTH_PATHS, _SUSPICIOUS_HEADERS, _BRAND, _BRAND_LOGO, _IP_LOOKUP, _SECRET_PATHS, _NOTIFY, _HEALTH
+    global _TOOL_UA, _PROBE_PATHS, _SKIP, _TRUSTED_IPS, _AUTH_STATUSES, _AUTH_PATHS, _SUSPICIOUS_HEADERS, _BRAND, _BRAND_LOGO, _IP_LOOKUP, _SECRET_PATHS, _NOTIFY, _HEALTH, _SHOW_INTERNAL
     thresholds = dict(DEFAULT_THRESHOLDS)
     thresholds["webhook"] = ""   # 알림 웹훅 주소(선택) — 설정 파일로 덮어씀
     if not path or not os.path.exists(path):
@@ -136,6 +139,8 @@ def load_config(path):
         _BRAND_LOGO = str(cfg["brand_logo"]).strip()
     if "ip_lookup" in cfg:
         _IP_LOOKUP = bool(cfg["ip_lookup"])
+    if "show_internal" in cfg:
+        _SHOW_INTERNAL = bool(cfg["show_internal"])
     if isinstance(cfg.get("notify"), dict):          # 알림 채널(텔레그램·이메일·웹훅)·매일 요약 시각
         _NOTIFY = dict(cfg["notify"])
     if isinstance(cfg.get("health"), dict):          # 사이트 응답·로그 멈춤 감시
@@ -742,12 +747,8 @@ def recommend(ip, path, status, ua, kind):
 
 
 def _fmt_time(ts):
-    """datetime → 화면용 시각. 밀리초가 있으면 밀리초까지(없으면 초 단위)."""
-    if ts and ts.microsecond:
-        return ts.strftime("%H:%M:%S.") + f"{ts.microsecond // 1000:03d}"
-    if ts:
-        return ts.strftime("%H:%M:%S")
-    return "—"
+    """datetime → 화면용 시각(초 단위). 밀리초는 너무 길어 보여 빼고 초까지만."""
+    return ts.strftime("%H:%M:%S") if ts else "—"
 
 
 def _timeline_entry(time_disp, ts_iso, ip, path, method, status, ua, kind):
@@ -1850,6 +1851,24 @@ def today_summary(conn=None, events=None, today=None):
     return {"date": day, "attempts": n, "blocked": b}
 
 
+def hourly_trend(events, hours=24, now=None):
+    """최근 24시간을 1시간 단위로 공격 수 집계 — 막대그래프용. 각 칸 = {label '14시', count}."""
+    now = now or datetime.now()
+    base = now.replace(minute=0, second=0, microsecond=0, tzinfo=None)
+    counts = {}
+    for e in events or []:
+        ts = e.get("ts")
+        if not ts or not _is_suspicious(e) or any(e["path"].startswith(s) for s in _SKIP):
+            continue
+        hr = ts.replace(minute=0, second=0, microsecond=0, tzinfo=None)
+        counts[hr] = counts.get(hr, 0) + 1
+    out = []
+    for i in range(hours - 1, -1, -1):
+        hr = base - timedelta(hours=i)
+        out.append({"label": hr.strftime("%H"), "hour": hr.strftime("%m-%d %H:00"), "count": counts.get(hr, 0)})
+    return out
+
+
 # ──────────────────────────────────────────────────────────────────────────
 # 알림 · 매일 요약 · 감시 상태 — "화면을 안 봐도 안심할 수 있게"
 #   · 즉시 알림: 사고 의심('뚫렸나?'), 사이트 응답 없음/복구, 로그 멈춤
@@ -2486,6 +2505,18 @@ _DASHBOARD_HTML = """<!doctype html>
   :root[data-theme="light"] .where.k-scanner { color:#0969da; }
   :root[data-theme="light"] .where.k-isp     { color:#1b7c83; }
   .knote { color:var(--muted); font-size:12px; }
+  .hidenote { color:var(--muted); font-size:12.5px; margin:2px 0 0; padding:9px 13px;
+              background:var(--panel); border:1px solid var(--border); border-radius:9px; }
+  .hidenote:empty { display:none; }
+  .trendwrap { margin:0 0 14px; padding:13px 16px; background:var(--panel); border:1px solid var(--border); border-radius:11px; }
+  .trendwrap h3 { margin:0 0 10px; font-size:13px; color:var(--text); font-weight:700; }
+  .trendsub { color:var(--faint); font-weight:400; font-size:11px; letter-spacing:.02em; }
+  .trend { display:flex; align-items:flex-end; gap:3px; height:92px; }
+  .tbar { flex:1 1 0; display:flex; flex-direction:column; justify-content:flex-end; height:100%; min-width:0; }
+  .tbarfill { width:100%; background:var(--accent); border-radius:3px 3px 0 0; transition:height .2s; }
+  .tbarfill.peak { background:var(--danger); }
+  .tbarfill.zero { background:var(--rowline); height:3px; border-radius:3px; }
+  .tbar .tlab { font-size:9px; color:var(--faint); text-align:center; margin-top:4px; height:12px; white-space:nowrap; overflow:hidden; }
   .kinddesc { color:var(--muted); font-size:12px; font-weight:400; margin-top:3px; line-height:1.5; max-width:560px; }
   /* 맨 위 신호등 — 초록=조치 필요 없음 / 빨강=확인 필요(사고 의심) / 주황=감시 이상 */
   .lamp { margin:16px 20px 0; border-radius:12px; padding:12px 16px; border:1px solid var(--border2); background:var(--panel); }
@@ -2546,7 +2577,7 @@ _DASHBOARD_HTML = """<!doctype html>
 
   <div class="tiles">
     <div class="tile clk" onclick="tileClick('attempt')" title="클릭: 공격 요청 전체를 타임라인에서 보기">
-      <div class="n" id="attempt">0</div><div class="l">공격 요청(건) <span class="more">보기 ›</span></div></div>
+      <div class="n" id="attempt">0</div><div class="l">공격 요청(외부·누적) <span class="more">보기 ›</span></div></div>
     <div class="tile warn clk" onclick="tileClick('watch')" title="클릭: 경고 단계 IP 목록">
       <div class="n" id="warn">0</div><div class="l">경고 <span class="more">보기 ›</span></div></div>
     <div class="tile danger clk" onclick="tileClick('alert')" title="클릭: 위험 단계 IP 목록">
@@ -2555,7 +2586,9 @@ _DASHBOARD_HTML = """<!doctype html>
       <div class="n" id="ipc">0</div><div class="l">공격 의심 IP <span class="more">보기 ›</span></div></div>
   </div>
 
+  <div id="trendwrap" class="trendwrap"><h3>📈 최근 24시간 공격 추이 <span class="trendsub">외부 · 1시간 단위</span></h3><div id="trend" class="trend"></div></div>
   <div id="toppanels" class="toppanels"></div>
+  <div id="hidenote" class="hidenote"></div>
   <div id="dist"></div>
   <div id="blocked"></div>
   <div id="trusted"></div>
@@ -2647,6 +2680,10 @@ function render(d){
   document.getElementById('ipc').textContent     = d.ip_count;
 
   var dist = d.dist || [];
+  renderTrend(d.trend || []);
+  var hi = d.hidden_internal || {};
+  document.getElementById('hidenote').innerHTML = (hi.reqs ?
+    '🏠 사내 트래픽 ' + hi.reqs + '건(IP ' + hi.ips + '개)은 집계에서 제외했어요 — 공유기를 거친 직원·테스트예요. (설정 show_internal 로 포함 가능)' : '');
   document.getElementById('dist').innerHTML = dist.map(function(x){
     return '<div class="d">🌐 ' + esc(x.kind) + ' — 서로 다른 IP '
          + x.ips + '개 (한 ' + x.window + '초 창)</div>';
@@ -2666,6 +2703,19 @@ function render(d){
 }
 
 // Top 패널 — 가장 많이 공격한 IP·경로(막대 길이=횟수). 클릭하면 그 값으로 검색.
+function renderTrend(trend){
+  var el = document.getElementById('trend'); if(!el){ return; }
+  if(!trend.length){ el.innerHTML = '<div class="pempty">데이터 없음</div>'; return; }
+  var max = 1, i;
+  for(i = 0; i < trend.length; i++){ if(trend[i].count > max){ max = trend[i].count; } }
+  el.innerHTML = trend.map(function(t, i){
+    var h = Math.round(t.count / max * 100);
+    var cls = (t.count === max && max > 1) ? ' peak' : (t.count ? '' : ' zero');
+    return '<div class="tbar" title="' + esc(t.hour) + ' · ' + t.count + '건">'
+      + '<div class="tbarfill' + cls + '" style="height:' + (t.count ? Math.max(h, 6) : 2) + '%"></div>'
+      + '<div class="tlab">' + (i % 3 === 0 ? esc(t.label) : '') + '</div></div>';
+  }).join('');
+}
 function renderTop(d){
   var ips = d.top_ips || [], paths = d.top_paths || [];
   var maxI = ips.length ? ips[0].count : 1;
@@ -3559,17 +3609,28 @@ def run_dashboard(a):
                     trusted = set(state["trusted"])          # 신뢰 IP 스냅샷
                 if trusted:
                     events = [e for e in events if e["ip"] not in trusted]  # 오탐 IP 제외
+                if conn is not None:
+                    store_events(conn, events)               # 흔적을 DB 에 영구 저장(사내 포함 — IP 클릭으로 볼 수 있게)
+                # 사내·사설 IP 는 기본으로 집계에서 뺀다(공유기 헤어핀으로 직원·테스트가 뭉쳐 보임). 저장은 위에서 이미 함.
+                hidden_internal = {}
+                if not _SHOW_INTERNAL:
+                    ints = [e for e in events if _is_internal(e["ip"]) and _is_suspicious(e)
+                            and not any(e["path"].startswith(s) for s in _SKIP)]
+                    if ints:
+                        hidden_internal = {"reqs": len(ints), "ips": len({e["ip"] for e in ints})}
+                    events = [e for e in events if not _is_internal(e["ip"])]   # 화면 집계는 외부만
                 results = analyze(events, a.window, a.probe_threshold,
                                   a.auth_threshold, a.rate_threshold, a.score_threshold)
                 dist = detect_distributed(events, a.window, a.dist_threshold)
                 if conn is not None:
-                    store_events(conn, events)               # 흔적을 DB 에 영구 저장
                     timeline = recent_intrusions(conn, 60)   # 타임라인은 DB 에서(과거까지)
-                    if trusted:
-                        timeline = [t for t in timeline if t["ip"] not in trusted]  # 과거 저장분도 숨김
+                    timeline = [t for t in timeline if t["ip"] not in trusted
+                                and (_SHOW_INTERNAL or not _is_internal(t["ip"]))]
                 else:
-                    timeline = build_timeline(events, 60)     # DB 없으면 현재 로그에서
+                    timeline = build_timeline(events, 60)     # DB 없으면 현재 로그에서(이미 외부만)
                 payload = build_dashboard_payload(results, dist, timeline)
+                payload["hidden_internal"] = hidden_internal
+                payload["trend"] = hourly_trend(events)   # 최근 24시간 시간대별(외부)
                 # '뚫렸나?' — 실제 사고일 수 있는 것만(출처 정보가 오면 다음 차례에 다시 판단)
                 with lock:
                     ipcache = dict(state["ipinfo"])
@@ -3577,7 +3638,7 @@ def run_dashboard(a):
                 if conn is not None:
                     fresh_incs = store_incidents(conn, incs)
                     payload["incidents"] = load_incidents(conn, open_only=True, limit=50)
-                    payload["today"] = today_summary(conn=conn)
+                    payload["today"] = today_summary(events=events)   # 외부 기준(사내 제외)으로 신호등과 집계 일치
                 else:
                     with lock:
                         mem = state.setdefault("mem_incidents", {})
