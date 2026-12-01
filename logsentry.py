@@ -1833,6 +1833,41 @@ def persistent_attackers(conn, days=5, min_total=8, min_days=2, trusted=None, no
     return out
 
 
+def block_candidates(conn, ipinfo=None, days=5, min_total=15, min_days=3, trusted=None, blocked=None, now=None):
+    """[차단 추천] 여러 날 반복한 IP 중 '차단해도 안전하고 확실한' 것만 골라 근거와 함께.
+
+    persistent_attackers 보다 엄격(더 많이·더 여러 날). 추가 안전장치:
+      · 통신사·가정(ISP) IP 는 추천에서 제외(공유 회선이라 직원·고객이 막힐 위험)
+      · 출처가 호스팅·검색엔진이거나 분명한 공격이면 추천, 애매하면 '관찰'로 낮춤
+    실제 차단은 하지 않는다 — 사람이 보고 누르도록 '후보'만 돌려준다.
+    """
+    ipinfo = ipinfo or {}
+    blocked = set(blocked or ())
+    base = persistent_attackers(conn, days=days, min_total=min_total, min_days=min_days,
+                                trusted=trusted, now=now)
+    out = []
+    for p in base:
+        ip = p["ip"]
+        if ip in blocked:
+            continue
+        info = ipinfo.get(ip) or {}
+        kind = info.get("kind")
+        if kind == "isp":
+            continue                      # 통신사·가정 회선은 추천하지 않음(오탐 위험)
+        reasons = [f"최근 {days}일간 {p['count']}회 · {p['days']}일에 걸쳐 반복"]
+        where = _where_text(ip, ipinfo)
+        if where:
+            reasons.append(where + " IP")
+        # 확신도: 출처가 호스팅·검색엔진이면 높음, 모르면 중간
+        strong = kind in ("cloud", "scanner")
+        out.append({"ip": ip, "count": p["count"], "days": p["days"], "last": p["last"],
+                    "reasons": reasons, "confidence": "높음" if strong else "보통",
+                    "where": where})
+    # 확신도 높은 것 먼저, 그 안에서 횟수 많은 순
+    out.sort(key=lambda x: (x["confidence"] != "높음", -x["count"]))
+    return out
+
+
 def ack_incident(db_path, key, ack=True):
     """사고를 '확인함'(처리 완료)으로 — 지우지 않고 표시만(되돌릴 수 있게, 감사기록 남김)."""
     if not db_path or not key:
@@ -2298,6 +2333,8 @@ _DASHBOARD_HTML = """<!doctype html>
   .tbtn { background:var(--btn-bg); color:var(--btn-fg); border:1px solid var(--border2);
           border-radius:6px; padding:5px 11px; font-size:12px; cursor:pointer; }
   .tbtn:hover { border-color:var(--accent); }
+  .tbtn.rec { border-color:var(--danger); color:var(--danger); }
+  .rbn { background:var(--danger); color:#fff; border-radius:9px; padding:0 6px; font-size:11px; font-weight:700; margin-left:2px; }
   #status { font-size:12px; color:var(--muted); }
   .dot { display:inline-block; width:8px; height:8px; border-radius:50%;
          background:var(--green); margin-right:6px; vertical-align:middle; animation:pulse 2s infinite; }
@@ -2643,6 +2680,7 @@ _DASHBOARD_HTML = """<!doctype html>
   <header>
     <h1>__LS_LOGO__ <span>__LS_BRAND__ — 실시간 침입 감시</span></h1>
     <div class="hr">
+      <button class="tbtn rec" id="recbtn" onclick="openBlockRec()" style="display:none"></button>
       <button class="tbtn" onclick="openTrends()">📈 추이 현황</button>
       <button class="tbtn" onclick="openHistory()">📋 조치 기록</button>
       <button class="tbtn" onclick="openDeleted()">🗑 삭제함</button>
@@ -2763,6 +2801,11 @@ function render(d){
 
   var dist = d.dist || [];
   renderPersistent(d.persistent || []);
+  CANDS = d.block_candidates || [];
+  var rb = document.getElementById('recbtn');
+  if(rb){ if(CANDS.length){ rb.style.display = ''; rb.innerHTML = '🚫 차단 추천 <span class="rbn">' + CANDS.length + '</span>'; }
+          else { rb.style.display = 'none'; } }
+  if(REC_OPEN){ renderBlockRec(); }
   var hi = d.hidden_internal || {};
   document.getElementById('hidenote').innerHTML = (hi.reqs ?
     '🏠 사내 트래픽 ' + hi.reqs + '건(IP ' + hi.ips + '개)은 집계에서 제외했어요 — 공유기를 거친 직원·테스트예요. (설정 show_internal 로 포함 가능)' : '');
@@ -2837,6 +2880,34 @@ function renderKindBars(el, kinds){
       + '<span class="kbtrack"><span class="kbfill" style="width:' + w + '%"></span></span>'
       + '<span class="kbval">' + k.count + '</span></div>';
   }).join('');
+}
+// 차단 추천 — 여러 날 반복한 '확실한 공격자'만 근거와 함께(실제 차단은 사람이 누름)
+var CANDS = [], REC_OPEN = false;
+function openBlockRec(){
+  REC_OPEN = true; HISTORY_OPEN = false; DELETED_OPEN = false; TRENDS_OPEN = false;
+  showModal('🚫 차단 추천 <span class="rtag">여러 날 반복 · 통신사 IP 제외</span>', '<div class="hempty">불러오는 중…</div>', true);
+  renderBlockRec();
+}
+function renderBlockRec(){
+  if(!document.getElementById('m-body')){ return; }
+  if(!CANDS.length){
+    document.getElementById('m-body').innerHTML = '<div class="hempty">지금은 추천할 공격자가 없어요 👍 (며칠에 걸쳐 끈질기게 반복하는 확실한 IP만 올라와요)</div>';
+    return;
+  }
+  document.getElementById('m-body').innerHTML =
+    '<div class="disc">여러 날에 걸쳐 반복한 <b>확실한 공격자</b>만 골랐어요. 통신사·가정 IP는 직원·고객이 막힐 수 있어 <b>뺐어요</b>. '
+    + '차단은 사람이 직접 눌러요(바로 차단되진 않아요).</div>'
+    + '<div class="hscroll"><table class="ltab"><thead><tr><th>IP</th><th>출처</th><th>반복</th><th>확신</th><th>근거</th><th></th></tr></thead><tbody>'
+    + CANDS.map(function(c, i){
+        var cf = c.confidence === '높음' ? '<span class="lv alert">높음</span>' : '<span class="lv watch">보통</span>';
+        return '<tr><td class="mono">' + esc(c.ip) + '</td><td>' + esc(c.where || '-') + '</td>'
+          + '<td class="mono">' + c.count + '회 · ' + c.days + '일</td><td>' + cf + '</td>'
+          + '<td class="why">' + esc((c.reasons || []).join(' · ')) + '</td>'
+          + '<td style="white-space:nowrap">'
+          + '<button class="lbtn" onclick="doBlock(&#39;' + esc(c.ip) + '&#39;,&#39;ip&#39;,0)">🚫 차단</button> '
+          + '<button class="lbtn" onclick="doTrust(&#39;' + esc(c.ip) + '&#39;)">🟢 관찰(신뢰)</button> '
+          + '<button class="lbtn" onclick="openIpTimeline(&#39;' + esc(c.ip) + '&#39;)">기록</button></td></tr>';
+      }).join('') + '</tbody></table></div>';
 }
 // 공격 추이 현황 — 그래프만 모은 별도 화면
 var TRENDS_OPEN = false;
@@ -3364,6 +3435,7 @@ function showModal(titleHtml, bodyHtml, wide){
 function afterAction(){
   if(DELETED_OPEN){ openDeleted(); }
   else if(HISTORY_OPEN){ openHistory(); }
+  else if(REC_OPEN){ tick(); }            // 차단 추천 화면은 열어둔 채 갱신(다음 tick 이 renderBlockRec)
   else { closeDetail(); }
   tick();
 }
@@ -3587,7 +3659,7 @@ function openDetailEntry(e){
     + '</div>';
   document.getElementById('overlay').classList.add('on');
 }
-function closeDetail(){ HISTORY_OPEN = false; DELETED_OPEN = false; TRENDS_OPEN = false; document.getElementById('overlay').classList.remove('on'); }
+function closeDetail(){ HISTORY_OPEN = false; DELETED_OPEN = false; TRENDS_OPEN = false; REC_OPEN = false; document.getElementById('overlay').classList.remove('on'); }
 
 // 공격 내역 삭제(소프트) — 상세창의 '기록 삭제' 버튼. DETAIL(지금 띄운 한 건)을 쓴다.
 function doDeleteLog(){
@@ -3783,6 +3855,9 @@ def run_dashboard(a):
                     payload["incidents"] = load_incidents(conn, open_only=True, limit=50)
                     payload["today"] = today_summary(events=events)   # 외부 기준(사내 제외)으로 신호등과 집계 일치
                     payload["persistent"] = persistent_attackers(conn, trusted=trusted)  # 느린 공격(여러 날 반복)
+                    with lock:
+                        blkset = set(state["blocked"])
+                    payload["block_candidates"] = block_candidates(conn, ipcache, trusted=trusted, blocked=blkset)
                 else:
                     with lock:
                         mem = state.setdefault("mem_incidents", {})

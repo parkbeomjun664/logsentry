@@ -18,7 +18,7 @@ from logsentry import (LoginTracker, _block_refusal, _host_ok, _post_allowed, _i
                        _target_rule, _valid_ipv4, alert_key, analyze,
                        analyze_logins, block_ip, build_dashboard_payload,
                        build_timeline, detect_distributed, export_evidence,
-                       delete_logs, delete_many, edge_blocked, persistent_attackers, load_config, load_deleted, load_history, load_trusted, purge_logs, restore_logs, open_db, parse_line,
+                       delete_logs, delete_many, edge_blocked, persistent_attackers, block_candidates, load_config, load_deleted, load_history, load_trusted, purge_logs, restore_logs, open_db, parse_line,
                        recent_intrusions, intrusions_by_ip, hourly_trend, daily_trend, kind_counts, today_summary, recommend, is_tool, send_webhook, store_events,
                        trust_ip, unblock_ip, untrust_ip)
 
@@ -1599,6 +1599,31 @@ class TestPersistent(unittest.TestCase):
             r = persistent_attackers(conn)
             self.assertEqual([x["ip"] for x in r], ["45.33.0.9"])   # 느린 공격만
             self.assertEqual((r[0]["count"], r[0]["days"]), (10, 5))
+        finally:
+            conn.close(); os.remove(p)
+
+    def test_block_candidates(self):
+        conn, p = self._db()
+        try:
+            # _db 의 45.33.0.9 는 10회·5일 → min_total 15 미만이므로 기본 추천엔 안 뜸
+            self.assertEqual(block_candidates(conn), [])
+            # 더 많이 반복한 IP 추가
+            now = datetime.now()
+            for day in range(4):
+                for k in range(5):
+                    conn.execute("INSERT INTO intrusion(ts,ip,path,status,kind,severity,seen_at) VALUES(?,?,?,?,?,?,?)",
+                                 ((now-timedelta(days=day,hours=4*k)).isoformat(), "45.33.9.9", "/a", 401, "권한 밖 경로", "경고", "x"))
+                    conn.execute("INSERT INTO intrusion(ts,ip,path,status,kind,severity,seen_at) VALUES(?,?,?,?,?,?,?)",
+                                 ((now-timedelta(days=day,hours=4*k)).isoformat(), "84.75.40.186", "/a", 401, "권한 밖 경로", "경고", "x"))
+            conn.commit()
+            ipinfo = {"45.33.9.9": {"ok": True, "kind": "cloud", "country": "US"},
+                      "84.75.40.186": {"ok": True, "kind": "isp", "country": "AU"}}
+            r = block_candidates(conn, ipinfo=ipinfo)
+            ips = [x["ip"] for x in r]
+            self.assertIn("45.33.9.9", ips)            # 호스팅 = 추천
+            self.assertNotIn("84.75.40.186", ips)      # 통신사 = 제외(오탐 방지)
+            self.assertEqual(r[0]["confidence"], "높음")
+            self.assertEqual(block_candidates(conn, ipinfo=ipinfo, blocked={"45.33.9.9"}), [])  # 이미 차단은 빠짐
         finally:
             conn.close(); os.remove(p)
 
