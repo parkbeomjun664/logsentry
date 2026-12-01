@@ -7,6 +7,7 @@
 """
 import json
 import os
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -1575,6 +1576,46 @@ class TestTrendAndInternal(unittest.TestCase):
         self.assertTrue(logsentry._is_internal("10.0.0.5"))
         self.assertTrue(logsentry._is_internal("127.0.0.1"))
         self.assertFalse(logsentry._is_internal("27.100.38.10"))
+
+
+class TestBackup(unittest.TestCase):
+    """[v3.18] 흔적 DB 자가 백업 — 일관성·보관개수·설정 포함."""
+
+    def test_backup_keeps_and_restores(self):
+        import logsentry as L, time, shutil as _sh
+        d = tempfile.mkdtemp(); fd, dbp = tempfile.mkstemp(suffix=".db"); os.close(fd)
+        fd, cfg = tempfile.mkstemp(suffix=".json"); os.close(fd)
+        open(cfg, "w", encoding="utf-8").write('{"brand":"InfoGuard"}')
+        bdir = os.path.join(d, "backups")
+        try:
+            conn = open_db(dbp)
+            conn.execute("INSERT INTO intrusion(ts,ip,path,status,kind,severity,seen_at) VALUES('2026-12-01T10:00:00','1.2.3.4','/x',404,'없는 주소','경고','x')")
+            conn.commit()
+            for i in range(3):
+                L.backup_once(conn, bdir, cfg, keep=2); time.sleep(1.05)
+            dbs = [f for f in os.listdir(bdir) if f.endswith(".db")]
+            self.assertEqual(len(dbs), 2)                       # keep=2 만 남음
+            self.assertTrue(any(f.endswith(".json") for f in os.listdir(bdir)))  # 설정도 백업
+            bc = sqlite3.connect(os.path.join(bdir, sorted(dbs)[-1]))
+            self.assertEqual(bc.execute("SELECT COUNT(*) FROM intrusion").fetchone()[0], 1)  # 흔적 보존
+            bc.close(); conn.close()
+        finally:
+            _sh.rmtree(d, ignore_errors=True)
+            for f in (dbp, cfg):
+                try: os.remove(f)
+                except OSError: pass
+
+    def test_backup_config(self):
+        import logsentry as L
+        fd, p = tempfile.mkstemp(suffix=".json"); os.close(fd)
+        before = L._BACKUP
+        try:
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump({"backup": {"keep": 30, "every_hours": 12}}, f)
+            load_config(p)
+            self.assertEqual(L._BACKUP.get("keep"), 30)
+        finally:
+            L._BACKUP = before; os.remove(p)
 
 
 class TestPersistent(unittest.TestCase):

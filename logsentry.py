@@ -26,6 +26,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -101,7 +102,7 @@ def load_config(path):
     코드를 고치지 않고 회사마다 탐침 경로·도구 지문·신뢰 IP·문턱을 바꾸게 한다.
     파일이 없거나 읽기 실패하면 조용히 기본값을 쓴다(도구가 멈추지 않게).
     """
-    global _TOOL_UA, _PROBE_PATHS, _SKIP, _TRUSTED_IPS, _AUTH_STATUSES, _AUTH_PATHS, _SUSPICIOUS_HEADERS, _BRAND, _BRAND_LOGO, _IP_LOOKUP, _SECRET_PATHS, _NOTIFY, _HEALTH, _SHOW_INTERNAL
+    global _TOOL_UA, _PROBE_PATHS, _SKIP, _TRUSTED_IPS, _AUTH_STATUSES, _AUTH_PATHS, _SUSPICIOUS_HEADERS, _BRAND, _BRAND_LOGO, _IP_LOOKUP, _SECRET_PATHS, _NOTIFY, _HEALTH, _SHOW_INTERNAL, _BACKUP
     thresholds = dict(DEFAULT_THRESHOLDS)
     thresholds["webhook"] = ""   # 알림 웹훅 주소(선택) — 설정 파일로 덮어씀
     if not path or not os.path.exists(path):
@@ -145,6 +146,8 @@ def load_config(path):
         _NOTIFY = dict(cfg["notify"])
     if isinstance(cfg.get("health"), dict):          # 사이트 응답·로그 멈춤 감시
         _HEALTH = dict(cfg["health"])
+    if isinstance(cfg.get("backup"), dict):          # 흔적 DB 자가 백업
+        _BACKUP = dict(cfg["backup"])
     if "webhook" in cfg:
         thresholds["webhook"] = cfg["webhook"]
     thresholds.update(cfg.get("thresholds", {}))
@@ -1961,6 +1964,7 @@ def kind_counts(events):
 # ──────────────────────────────────────────────────────────────────────────
 _NOTIFY = {}          # 설정 "notify": {"telegram": {...}, "email": {...}, "webhook": "...", "daily_at": "08:30"}
 _HEALTH = {}          # 설정 "health": {"urls": [...], "interval": 300, "fail_after": 2, "log_stall_minutes": 90}
+_BACKUP = {}          # 설정 "backup": {"dir": ..., "keep": 14, "every_hours": 24, "enabled": true}
 _HEALTH_UA = "InfoGuard-health/1.0"     # 도구 지문(curl·python-urllib 등)에 안 걸리는 이름 — 감시 요청이 공격으로 안 잡히게
 _TG_TOKEN_RE = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{20,}$")
 
@@ -2234,6 +2238,38 @@ def daily_due(now, daily_at, last_sent):
     except ValueError:
         return False
     return (now.hour, now.minute) >= (hh, mm) and last_sent != now.strftime("%Y-%m-%d")
+
+
+def backup_once(conn, backup_dir, cfg_path=None, keep=14):
+    """침투 흔적 DB(+설정)를 백업 폴더에 날짜 붙여 복사. 오래된 건 keep 개만 남긴다.
+
+    sqlite3 온라인 백업 API 를 써서, 감시가 쓰는 중에도 '깨지지 않은' 복사본을 만든다.
+    서버가 망가지거나 DB 가 지워져도 과거 흔적이 남아 추적할 수 있다.
+    """
+    os.makedirs(backup_dir, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = os.path.join(backup_dir, f"logsentry-{stamp}.db")
+    dst = sqlite3.connect(dest)
+    try:
+        conn.backup(dst)                              # 온라인 백업(일관성 보장)
+    finally:
+        dst.close()
+    if cfg_path and os.path.exists(cfg_path):
+        try:
+            shutil.copy2(cfg_path, os.path.join(backup_dir, f"logsentry-{stamp}.json"))
+        except OSError:
+            pass
+    # 오래된 백업 정리 — 최근 keep 개만 남긴다
+    try:
+        dbs = sorted(f for f in os.listdir(backup_dir) if f.startswith("logsentry-") and f.endswith(".db"))
+        for old in dbs[:-keep] if keep > 0 else []:
+            for ext in (".db", ".json"):
+                f = os.path.join(backup_dir, old[:-3] + ext)
+                if os.path.exists(f):
+                    os.remove(f)
+    except OSError:
+        pass
+    return dest
 
 
 def get_meta(conn, key, default=""):
@@ -3931,6 +3967,13 @@ def run_dashboard(a):
         # 메일 바로가기 주소 — 폰 등 바깥에서 열 주소가 정해지면 notify.dashboard_url 로. 없으면 서버 PC 안 주소.
         dash_base = _NOTIFY.get("dashboard_url") or f"http://127.0.0.1:{a.dashboard}/"
         dash_local = not _NOTIFY.get("dashboard_url")
+        # 자가 백업 — 설정 "backup":{"dir","keep","every_hours","enabled"}. 기본: DB 폴더의 backups/ 에 하루 1번, 14개 보관.
+        _bk = (_BACKUP if isinstance(_BACKUP, dict) else {})
+        bk_on = bool(conn) and _bk.get("enabled", True)
+        bk_dir = _bk.get("dir") or (os.path.join(os.path.dirname(os.path.abspath(a.db)), "backups") if a.db else "")
+        bk_every = max(1, int(_bk.get("every_hours", 24))) * 3600
+        bk_keep = int(_bk.get("keep", 14))
+        last_backup_ts = 0.0
 
         def _epoch(ts):
             try:
@@ -3978,6 +4021,18 @@ def run_dashboard(a):
                                                 link=lk)
                         if any(v == "ok" for v in res.values()):
                             set_meta(conn, "last_daily", now.strftime("%Y-%m-%d"))
+                # 자가 백업 — 재시작해도 두 번 안 하게 meta 의 시각을 기준으로
+                if bk_on and bk_dir:
+                    if last_backup_ts == 0.0:
+                        last_backup_ts = _epoch(get_meta(conn, "last_backup")) if get_meta(conn, "last_backup") else 0.0
+                    if now_ts - last_backup_ts >= bk_every:
+                        try:
+                            dest = backup_once(conn, bk_dir, a.config, bk_keep)
+                            last_backup_ts = now_ts
+                            set_meta(conn, "last_backup", datetime.now().isoformat(timespec="seconds"))
+                            print(f"💾 백업 완료: {dest}")
+                        except Exception as be:  # noqa: BLE001
+                            print(f"⚠ 백업 실패(무시하고 계속): {be}")
             except Exception as e:  # noqa: BLE001 — 알림·감시가 실패해도 상황판은 멈추지 않는다
                 print(f"⚠ 알림·감시 실패(무시하고 계속): {e}")
             time.sleep(15)
