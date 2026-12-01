@@ -18,7 +18,7 @@ from logsentry import (LoginTracker, _block_refusal, _host_ok, _post_allowed, _i
                        _target_rule, _valid_ipv4, alert_key, analyze,
                        analyze_logins, block_ip, build_dashboard_payload,
                        build_timeline, detect_distributed, export_evidence,
-                       delete_logs, delete_many, edge_blocked, load_config, load_deleted, load_history, load_trusted, purge_logs, restore_logs, open_db, parse_line,
+                       delete_logs, delete_many, edge_blocked, persistent_attackers, load_config, load_deleted, load_history, load_trusted, purge_logs, restore_logs, open_db, parse_line,
                        recent_intrusions, intrusions_by_ip, hourly_trend, daily_trend, kind_counts, today_summary, recommend, is_tool, send_webhook, store_events,
                        trust_ip, unblock_ip, untrust_ip)
 
@@ -1575,6 +1575,41 @@ class TestTrendAndInternal(unittest.TestCase):
         self.assertTrue(logsentry._is_internal("10.0.0.5"))
         self.assertTrue(logsentry._is_internal("127.0.0.1"))
         self.assertFalse(logsentry._is_internal("27.100.38.10"))
+
+
+class TestPersistent(unittest.TestCase):
+    """[v3.17] 느린 공격 탐지 — 여러 날에 걸쳐 조금씩 오는 IP."""
+
+    def _db(self):
+        fd, p = tempfile.mkstemp(suffix=".db"); os.close(fd)
+        conn = open_db(p); now = datetime.now()
+        def ins(ip, dt):
+            conn.execute("INSERT INTO intrusion(ts,ip,path,status,kind,severity,seen_at) VALUES(?,?,?,?,?,?,?)",
+                         (dt.isoformat(), ip, "/x", 404, "없는 주소", "경고", "x"))
+        for day in range(5):                 # 느린 공격: 5일·10건
+            for k in range(2): ins("45.33.0.9", now - timedelta(days=day, hours=k))
+        for k in range(30): ins("185.220.101.5", now - timedelta(minutes=k))   # 오늘 몰아침(1일)
+        for day in range(3): ins("192.168.10.1", now - timedelta(days=day))    # 사내
+        for day in range(3): ins("77.90.185.130", now - timedelta(days=day))   # 적음(3건)
+        return conn, p
+
+    def test_catches_slow_only(self):
+        conn, p = self._db()
+        try:
+            r = persistent_attackers(conn)
+            self.assertEqual([x["ip"] for x in r], ["45.33.0.9"])   # 느린 공격만
+            self.assertEqual((r[0]["count"], r[0]["days"]), (10, 5))
+        finally:
+            conn.close(); os.remove(p)
+
+    def test_excludes_internal_and_trusted(self):
+        conn, p = self._db()
+        try:
+            self.assertNotIn("192.168.10.1", [x["ip"] for x in persistent_attackers(conn)])  # 사내 제외
+            self.assertEqual(persistent_attackers(conn, trusted={"45.33.0.9"}), [])           # 신뢰 제외
+            self.assertEqual(persistent_attackers(conn, min_days=6), [])                      # 6일 이상 요구하면 없음
+        finally:
+            conn.close(); os.remove(p)
 
 
 if __name__ == "__main__":

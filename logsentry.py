@@ -1813,6 +1813,26 @@ def load_incidents(conn, open_only=True, limit=100):
     return out
 
 
+def persistent_attackers(conn, days=5, min_total=8, min_days=2, trusted=None, now=None):
+    """[느린 공격 탐지] 여러 날에 걸쳐 조금씩 오는 IP — 60초 창에는 안 걸리는 'low-and-slow'를 잡는다.
+
+    최근 N일 안에서 '합계 min_total 건 이상' + '서로 다른 min_days 일 이상' 나타난 IP.
+    한 번에 몰아친 게 아니라 여러 날 반복한 것만(끈질긴 공격자·주기적 봇). 사내·신뢰 IP 는 뺀다.
+    """
+    cutoff = ((now or datetime.now()) - timedelta(days=days)).strftime("%Y-%m-%d")
+    trusted = set(trusted or ())
+    rows = conn.execute(
+        "SELECT ip, COUNT(*) c, COUNT(DISTINCT substr(ts,1,10)) d, MIN(ts), MAX(ts) FROM intrusion"
+        " WHERE COALESCE(deleted,0)=0 AND ts>=? GROUP BY ip"
+        " HAVING c>=? AND d>=? ORDER BY c DESC LIMIT 20", (cutoff, min_total, min_days)).fetchall()
+    out = []
+    for ip, c, d, first, last in rows:
+        if not ip or ip in trusted or _is_internal(ip):
+            continue
+        out.append({"ip": ip, "count": c, "days": d, "first": first or "", "last": last or ""})
+    return out
+
+
 def ack_incident(db_path, key, ack=True):
     """사고를 '확인함'(처리 완료)으로 — 지우지 않고 표시만(되돌릴 수 있게, 감사기록 남김)."""
     if not db_path or not key:
@@ -2536,6 +2556,14 @@ _DASHBOARD_HTML = """<!doctype html>
   .hidenote { color:var(--muted); font-size:12.5px; margin:8px 20px 0; padding:9px 13px;
               background:var(--panel); border:1px solid var(--border); border-radius:9px; }
   .hidenote:empty { display:none; }
+  .persist { margin:8px 20px 0; padding:10px 14px; background:var(--disc-bg); border:1px solid var(--disc-bd); border-radius:9px; }
+  .persist .phead { font-size:13px; color:var(--disc-fg); font-weight:700; margin-bottom:8px; }
+  .persist .psub { color:var(--muted); font-weight:400; font-size:11.5px; }
+  .persist .prows { display:flex; flex-wrap:wrap; gap:7px; }
+  .pchip { font-size:12.5px; font-family:inherit; color:var(--text); background:var(--panel);
+           border:1px solid var(--border2); border-radius:7px; padding:5px 10px; cursor:pointer; }
+  .pchip:hover { border-color:var(--warn); }
+  .pchip b { color:var(--disc-fg); }
   .trendwrap { margin:8px 20px 12px; padding:11px 15px 9px; background:var(--panel); border:1px solid var(--border); border-radius:10px; }
   .trendwrap h3 { margin:0 0 9px; font-size:12px; color:var(--muted); font-weight:700; }
   .trendsub { color:var(--faint); font-weight:400; font-size:11px; letter-spacing:.02em; }
@@ -2639,6 +2667,7 @@ _DASHBOARD_HTML = """<!doctype html>
 
   <div id="toppanels" class="toppanels"></div>
   <div id="hidenote" class="hidenote"></div>
+  <div id="persist"></div>
   <div id="dist"></div>
   <div id="blocked"></div>
   <div id="trusted"></div>
@@ -2733,6 +2762,7 @@ function render(d){
   document.getElementById('ipc').textContent     = d.ip_count;
 
   var dist = d.dist || [];
+  renderPersistent(d.persistent || []);
   var hi = d.hidden_internal || {};
   document.getElementById('hidenote').innerHTML = (hi.reqs ?
     '🏠 사내 트래픽 ' + hi.reqs + '건(IP ' + hi.ips + '개)은 집계에서 제외했어요 — 공유기를 거친 직원·테스트예요. (설정 show_internal 로 포함 가능)' : '');
@@ -2755,6 +2785,18 @@ function render(d){
 }
 
 // Top 패널 — 가장 많이 공격한 IP·경로(막대 길이=횟수). 클릭하면 그 값으로 검색.
+// 끈질긴 공격자(여러 날 반복 = 느린 공격) 배너 — 60초 창엔 안 걸리는 것들
+function renderPersistent(list){
+  var el = document.getElementById('persist'); if(!el){ return; }
+  if(!list.length){ el.className = ''; el.innerHTML = ''; return; }
+  el.className = 'persist';
+  el.innerHTML = '<div class="phead">🕒 끈질긴 공격자 ' + list.length + '명 '
+    + '<span class="psub">— 60초 안엔 안 걸리지만, 여러 날에 걸쳐 조금씩 두드린 IP예요. 클릭하면 기록을 봅니다.</span></div>'
+    + '<div class="prows">' + list.map(function(p){
+      return '<button class="pchip" onclick="openIpTimeline(&#39;' + esc(p.ip) + '&#39;)">'
+        + esc(p.ip) + whereHtml(p.ip) + ' <b>' + p.count + '건</b> · ' + p.days + '일</button>';
+    }).join('') + '</div>';
+}
 // 시계열 라인 차트(area+line+점) — 추이 현황 화면. data=[{label,count,hour}]
 // 왜곡을 막으려고 실제 그려질 폭(clientWidth)을 좌표로 쓴다(모달이라 폭 고정).
 function renderLine(host, axisEl, data, every){
@@ -3740,6 +3782,7 @@ def run_dashboard(a):
                     fresh_incs = store_incidents(conn, incs)
                     payload["incidents"] = load_incidents(conn, open_only=True, limit=50)
                     payload["today"] = today_summary(events=events)   # 외부 기준(사내 제외)으로 신호등과 집계 일치
+                    payload["persistent"] = persistent_attackers(conn, trusted=trusted)  # 느린 공격(여러 날 반복)
                 else:
                     with lock:
                         mem = state.setdefault("mem_incidents", {})
