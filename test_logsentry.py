@@ -20,7 +20,7 @@ from logsentry import (LoginTracker, _block_refusal, _host_ok, _post_allowed, _i
                        analyze_logins, block_ip, build_dashboard_payload,
                        build_timeline, detect_distributed, export_evidence,
                        delete_logs, delete_many, edge_blocked, persistent_attackers, block_candidates, load_config, load_deleted, load_history, load_trusted, purge_logs, restore_logs, open_db, parse_line,
-                       recent_intrusions, intrusions_by_ip, hourly_trend, daily_trend, kind_counts, today_summary, recommend, is_tool, send_webhook, store_events,
+                       recent_intrusions, intrusions_by_ip, hourly_trend, daily_trend, kind_counts, country_attacks, today_summary, recommend, is_tool, send_webhook, store_events,
                        trust_ip, unblock_ip, untrust_ip)
 
 # 기본 문턱(main 의 기본값과 같게)
@@ -1711,6 +1711,25 @@ class TestPayloadAttack(unittest.TestCase):
         e = self.ev("/admin?id=1%27%20OR%201=1")
         self.assertEqual(L._event_kind(e), "공격 페이로드")
 
+
+class TestGeoMap(unittest.TestCase):
+    """[v3.20] 공격 지도 — 나라별 집계 + 좌표."""
+
+    def test_country_attacks(self):
+        def ev(ip, path="/.env"):
+            return parse_line(nginx(ip, "08:00:00", "GET", path, 404, "zgrab"))
+        events = [ev("27.100.38.10"), ev("27.100.38.10"), ev("45.148.10.238"),
+                  ev("139.162.3.141"), ev("192.168.10.1")]
+        info = {"27.100.38.10": {"country": "IN"}, "45.148.10.238": {"country": "AD"},
+                "139.162.3.141": {"country": "US"}, "192.168.10.1": {"country": "KR"}}
+        g = country_attacks(events, info)
+        d = dict((x["cc"], x) for x in g)
+        self.assertEqual(d["IN"]["count"], 2)          # 많은 순
+        self.assertEqual(g[0]["cc"], "IN")
+        self.assertEqual(d["IN"]["country_ko"], "인도")
+        self.assertIn("lat", d["IN"]); self.assertIn("lon", d["IN"])
+        self.assertNotIn("AD", d)                       # 좌표 없는 나라(안도라)는 제외
+        self.assertNotIn("KR", d)                       # 사내(192.168)는 _is_internal 로 제외
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1981,6 +1981,49 @@ def daily_trend(events, days=7, now=None):
     return out
 
 
+# 나라별 대략 중심 좌표(위도, 경도) — 공격 지도에서 점·화살표 위치 계산용
+_COUNTRY_LL = {
+    "KR": (37.0, 127.5), "US": (39.0, -98.0), "CN": (35.0, 105.0), "JP": (36.0, 138.0),
+    "RU": (61.0, 90.0), "DE": (51.0, 10.0), "NL": (52.3, 5.3), "GB": (54.0, -2.0),
+    "FR": (46.0, 2.0), "IN": (22.0, 79.0), "SG": (1.35, 103.8), "HK": (22.3, 114.2),
+    "TW": (23.7, 121.0), "VN": (16.0, 108.0), "BR": (-10.0, -52.0), "CA": (56.0, -106.0),
+    "AU": (-25.0, 134.0), "ID": (-2.0, 118.0), "TH": (15.0, 101.0), "PH": (13.0, 122.0),
+    "MY": (3.0, 102.0), "UA": (49.0, 32.0), "PL": (52.0, 19.0), "RO": (46.0, 25.0),
+    "BG": (42.7, 25.5), "TR": (39.0, 35.0), "IR": (32.0, 53.0), "IT": (42.8, 12.8),
+    "ES": (40.0, -4.0), "SE": (62.0, 15.0), "CH": (46.8, 8.2), "FI": (64.0, 26.0),
+    "LT": (55.2, 23.9), "LV": (56.9, 24.6), "MD": (47.0, 28.9), "SC": (-4.6, 55.5),
+    "BZ": (17.2, -88.5), "PA": (8.5, -80.0), "ZA": (-29.0, 24.0), "MX": (23.0, -102.0),
+    "AR": (-34.0, -64.0), "CL": (-30.0, -71.0), "EG": (27.0, 30.0), "IL": (31.5, 34.8),
+    "AE": (24.0, 54.0), "SA": (24.0, 45.0), "PK": (30.0, 70.0), "BD": (24.0, 90.0),
+    "KZ": (48.0, 68.0), "CZ": (49.8, 15.5), "AT": (47.5, 14.5), "BE": (50.6, 4.6),
+    "DK": (56.0, 10.0), "NO": (62.0, 10.0), "IE": (53.3, -8.0), "PT": (39.5, -8.0),
+    "GR": (39.0, 22.0), "HU": (47.0, 19.5), "EE": (58.6, 25.0), "NG": (9.1, 8.7),
+    "KE": (0.2, 37.9), "MN": (46.9, 103.8), "KH": (12.5, 105.0), "NZ": (-42.0, 173.0),
+}
+
+
+def country_attacks(events, ipinfo=None):
+    """나라별 공격 수(많은 순) + 좌표 — 공격 지도용. 출처(나라)를 아는 외부 IP 만."""
+    ipinfo = ipinfo or {}
+    c = Counter()
+    for e in events or []:
+        if not _is_suspicious(e) or any(e["path"].startswith(s) for s in _SKIP):
+            continue
+        if _is_internal(e["ip"]):
+            continue
+        cc = str((ipinfo.get(e["ip"]) or {}).get("country") or "").upper()
+        if cc:
+            c[cc] += 1
+    out = []
+    for cc, n in c.most_common():
+        ll = _COUNTRY_LL.get(cc)
+        if not ll:
+            continue
+        out.append({"cc": cc, "country_ko": _COUNTRY_KO.get(cc, cc),
+                    "count": n, "lat": ll[0], "lon": ll[1]})
+    return out
+
+
 def kind_counts(events):
     """유형별 공격 수(많은 순) — 추이 화면의 유형 분포 막대용."""
     c = Counter()
@@ -2697,6 +2740,18 @@ _DASHBOARD_HTML = """<!doctype html>
   .lchart .ld { fill:var(--accent); stroke:var(--inset); stroke-width:1.5; }
   .lchart .ld.pk { r:5; stroke:var(--panel); stroke-width:2; }
   .lchart .lpk { fill:var(--text); font-size:11px; font-weight:700; }
+  /* 공격 지도 */
+  .geowrap { }
+  .gmap { display:block; background:var(--inset); border:1px solid var(--rowline); border-radius:10px; }
+  .gocean { fill:var(--inset); }
+  .ggrid { stroke:var(--rowline); stroke-width:1; opacity:.6; }
+  .garc { fill:none; stroke:var(--warn); stroke-width:1.4; opacity:.45; stroke-linecap:round; }
+  .gdot { fill:#ffd36b; filter:drop-shadow(0 0 3px var(--warn)); }
+  .gsrc { fill:var(--warn); }
+  .glab { fill:var(--text); font-size:12px; font-weight:600; }
+  .gtgt { fill:var(--danger); stroke:#fff; stroke-width:1.5; }
+  .gpulse { fill:var(--danger); }
+  .gtlab { fill:var(--danger); font-size:12.5px; font-weight:700; }
   .kindbars { display:flex; flex-direction:column; gap:10px; }
   .kbrow { display:flex; align-items:center; gap:13px; font-size:13px; }
   .kblab { width:96px; flex:none; color:var(--text); text-align:right; }
@@ -2753,6 +2808,7 @@ _DASHBOARD_HTML = """<!doctype html>
     <h1>__LS_LOGO__ <span>__LS_BRAND__ — 실시간 침입 감시</span></h1>
     <div class="hr">
       <button class="tbtn rec" id="recbtn" onclick="openBlockRec()" style="display:none"></button>
+      <button class="tbtn" onclick="openGeoMap()">🌍 공격 지도</button>
       <button class="tbtn" onclick="openTrends()">📈 추이 현황</button>
       <button class="tbtn" onclick="openHistory()">📋 조치 기록</button>
       <button class="tbtn" onclick="openDeleted()">🗑 삭제함</button>
@@ -2878,6 +2934,7 @@ function render(d){
   if(rb){ if(CANDS.length){ rb.style.display = ''; rb.innerHTML = '🚫 차단 추천 <span class="rbn">' + CANDS.length + '</span>'; }
           else { rb.style.display = 'none'; } }
   if(REC_OPEN){ renderBlockRec(); }
+  if(GEO_OPEN){ renderGeo(document.getElementById('geomap')); }
   var hi = d.hidden_internal || {};
   document.getElementById('hidenote').innerHTML = (hi.reqs ?
     '🏠 사내 트래픽 ' + hi.reqs + '건(IP ' + hi.ips + '개)은 집계에서 제외했어요 — 공유기를 거친 직원·테스트예요. (설정 show_internal 로 포함 가능)' : '');
@@ -2952,6 +3009,48 @@ function renderKindBars(el, kinds){
       + '<span class="kbtrack"><span class="kbfill" style="width:' + w + '%"></span></span>'
       + '<span class="kbval">' + k.count + '</span></div>';
   }).join('');
+}
+// 🌍 공격 지도 — 세계 평면(equirectangular)에 공격 나라 → 한국으로 화살표가 날아오게
+var GEO_OPEN = false;
+function openGeoMap(){
+  GEO_OPEN = true; HISTORY_OPEN = false; DELETED_OPEN = false; TRENDS_OPEN = false; REC_OPEN = false;
+  showModal('🌍 공격 지도 <span class="rtag">어느 나라에서 오나 · 외부 공격</span>',
+    '<div id="geomap" class="geowrap"></div>', true);
+  renderGeo(document.getElementById('geomap'));
+}
+function renderGeo(host){
+  if(!host){ return; }
+  var geo = (DASH && DASH.geo) || [];
+  var W = 1000, H = 500, sx = 854, sy = 147;      // 한국(서울) 좌표
+  function gx(lon){ return +(((lon + 180) / 360) * W).toFixed(1); }
+  function gy(lat){ return +(((90 - lat) / 180) * H).toFixed(1); }
+  if(!geo.length){
+    host.innerHTML = '<div class="hempty">아직 나라별 공격 데이터가 없어요. 출처 조회(설정 ip_lookup)가 켜져 있어야 나라가 보여요.</div>';
+    return;
+  }
+  var grid = '', lon, lat;
+  for(lon = -150; lon <= 150; lon += 30){ grid += '<line class="ggrid" x1="' + gx(lon) + '" y1="0" x2="' + gx(lon) + '" y2="' + H + '"/>'; }
+  for(lat = -60; lat <= 60; lat += 30){ grid += '<line class="ggrid" x1="0" y1="' + gy(lat) + '" x2="' + W + '" y2="' + gy(lat) + '"/>'; }
+  var top = geo.slice(0, 12), maxc = top[0].count || 1, arcs = '', pts = '';
+  top.forEach(function(g, gi){
+    var x1 = gx(g.lon), y1 = gy(g.lat);
+    var mx = (x1 + sx) / 2, my = (y1 + sy) / 2 - Math.abs(x1 - sx) * 0.22 - 24;   // 위로 띄운 곡선
+    var d = 'M' + x1 + ' ' + y1 + ' Q' + mx.toFixed(1) + ' ' + my.toFixed(1) + ' ' + sx + ' ' + sy;
+    var dur = (2.6 - Math.min(g.count / maxc, 1) * 1.2).toFixed(1);               // 많이 올수록 빠르게
+    arcs += '<path class="garc" d="' + d + '"/>'
+      + '<circle class="gdot" r="3.2"><animateMotion dur="' + dur + 's" repeatCount="indefinite" path="' + d + '"/></circle>';
+    var r = 3 + Math.round(Math.min(g.count / maxc, 1) * 4);
+    // 라벨이 겹치지 않게 번갈아 위/아래로
+    var up = (gi % 2 === 0);
+    var ly = up ? (y1 - r - 5) : (y1 + r + 13);
+    pts += '<circle class="gsrc" cx="' + x1 + '" cy="' + y1 + '" r="' + r + '"/>'
+      + '<text class="glab" x="' + x1 + '" y="' + ly.toFixed(1) + '" text-anchor="middle">' + esc(g.country_ko) + ' ' + g.count + '</text>';
+  });
+  var tgt = '<circle class="gpulse" cx="' + sx + '" cy="' + sy + '" r="5"><animate attributeName="r" values="5;26" dur="1.8s" repeatCount="indefinite"/><animate attributeName="opacity" values="0.7;0" dur="1.8s" repeatCount="indefinite"/></circle>'
+    + '<circle class="gtgt" cx="' + sx + '" cy="' + sy + '" r="5"/>'
+    + '<text class="gtlab" x="' + sx + '" y="' + (sy + 20) + '" text-anchor="middle">한국 (우리 서버)</text>';
+  host.innerHTML = '<svg class="gmap" viewBox="0 0 ' + W + ' ' + H + '" width="100%">'
+    + '<rect x="0" y="0" width="' + W + '" height="' + H + '" class="gocean"/>' + grid + arcs + pts + tgt + '</svg>';
 }
 // 차단 추천 — 여러 날 반복한 '확실한 공격자'만 근거와 함께(실제 차단은 사람이 누름)
 var CANDS = [], REC_OPEN = false;
@@ -3732,7 +3831,7 @@ function openDetailEntry(e){
     + '</div>';
   document.getElementById('overlay').classList.add('on');
 }
-function closeDetail(){ HISTORY_OPEN = false; DELETED_OPEN = false; TRENDS_OPEN = false; REC_OPEN = false; document.getElementById('overlay').classList.remove('on'); }
+function closeDetail(){ HISTORY_OPEN = false; DELETED_OPEN = false; TRENDS_OPEN = false; REC_OPEN = false; GEO_OPEN = false; document.getElementById('overlay').classList.remove('on'); }
 
 // 공격 내역 삭제(소프트) — 상세창의 '기록 삭제' 버튼. DETAIL(지금 띄운 한 건)을 쓴다.
 function doDeleteLog(){
@@ -3922,6 +4021,7 @@ def run_dashboard(a):
                 # '뚫렸나?' — 실제 사고일 수 있는 것만(출처 정보가 오면 다음 차례에 다시 판단)
                 with lock:
                     ipcache = dict(state["ipinfo"])
+                payload["geo"] = country_attacks(events, ipcache)   # 나라별 공격(공격 지도용)
                 incs = detect_incidents(events, ipcache, a.auth_threshold)
                 if conn is not None:
                     fresh_incs = store_incidents(conn, incs)
