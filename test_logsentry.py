@@ -1678,5 +1678,39 @@ class TestPersistent(unittest.TestCase):
             conn.close(); os.remove(p)
 
 
+class TestPayloadAttack(unittest.TestCase):
+    """[v3.19] 공격 페이로드 탐지(모의공격 점검으로 찾은 사각지대) — 요청 안의 공격 문자열."""
+
+    def ev(self, path):
+        return parse_line(nginx("8.8.8.8", "08:00:00", "GET", path, 200, "Mozilla/5.0"))
+
+    def test_catches_encoded_payloads(self):
+        import logsentry as L
+        for path in ["/item?id=1%27%20OR%20%271%27%3D%271",            # SQLi
+                     "/l?q=1%20UNION%20SELECT%20pw%20FROM%20users",    # UNION
+                     "/l?q=1+union+select+pw",                         # + 인코딩
+                     "/s?q=%3Cscript%3Ealert(1)%3C/script%3E",         # XSS
+                     "/d?f=../../../../etc/passwd",                    # 경로 순회
+                     "/..%2f..%2fwindows/win.ini",                     # 인코딩 경로 순회
+                     "/p?h=%24(cat%20/etc/passwd)"]:                   # 명령 주입
+            e = self.ev(path)
+            self.assertTrue(L._is_suspicious(e), path)
+            self.assertEqual(L._event_kind(e), "공격 페이로드", path)
+            self.assertEqual(L._severity("공격 페이로드"), "위험")
+
+    def test_no_false_positive_on_normal(self):
+        import logsentry as L
+        for path in ["/ko/products?page=2", "/api/orders?from=2026-01-01&to=2026-12-31",
+                     "/search?q=union%20station%20seoul", "/", "/ko/login", "/health"]:
+            e = self.ev(path)
+            self.assertEqual(L._payload_hit(e.get("raw") or e.get("path")), "", path)   # 공격 아님
+
+    def test_payload_beats_probe_in_kind(self):
+        import logsentry as L
+        # 탐침 경로 + 페이로드가 같이 있으면 더 위험한 '공격 페이로드'로
+        e = self.ev("/admin?id=1%27%20OR%201=1")
+        self.assertEqual(L._event_kind(e), "공격 페이로드")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

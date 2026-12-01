@@ -91,6 +91,15 @@ _AUTH_PATHS = ()
 _SUSPICIOUS_HEADERS = ("next-action",)
 # 표준 HTTP 메서드 — 이 밖의 메서드(EXDW 등)는 스캐너의 서버 종류 떠보기로 본다
 _STD_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+# 공격 페이로드 시그니처 — 요청 경로·쿼리 안에 든 공격 문자열(오탐 낮은 명확한 것만).
+#   정상 URL 에는 거의 안 나오는 패턴만 골랐다. 한 번만 와도 '위험'으로 본다.
+_PAYLOAD_SIG = (
+    ("SQL 인젝션", (" union select", "union+select", "' or '", '" or "', " or 1=1", "or+1=1",
+                    "'or'1'='1", "information_schema", "sleep(", "benchmark(", "pg_sleep(", "' and '1'='1")),
+    ("XSS",       ("<script", "%3cscript", "javascript:", "onerror=", "onload=", "onmouseover=", "<img src=x")),
+    ("경로 순회",  ("../", "..\\", "..%2f", "..%5c", "%2e%2e/", "%2e%2e%2f", "/etc/passwd", "/windows/win.ini", "boot.ini")),
+    ("명령 주입",  ("$(", "`id`", "`whoami`", "/bin/sh", "/bin/bash", "cmd.exe", ";cat ", "|whoami", "%0acat ")),
+)
 # 문턱 기본값 — logsentry.json 의 "thresholds" 로 덮어쓸 수 있다
 DEFAULT_THRESHOLDS = {"window": 60, "probe": 5, "auth": 5, "rate": 20,
                       "score": 6, "dist_ip": 5}
@@ -179,7 +188,8 @@ def _parse_nginx(line):
         "ip": m.group("ip"),
         "ts": ts,
         "method": m.group("method"),
-        "path": m.group("path").split("?")[0],  # 쿼리스트링 제거
+        "path": m.group("path").split("?")[0],  # 쿼리스트링 제거(화면·집계용)
+        "raw": m.group("path"),                 # 원본(쿼리 포함) — 공격 페이로드 검사용
         "status": int(m.group("status")),
         "ua": m.group("ua"),
     }
@@ -215,6 +225,7 @@ def _parse_caddy(o):
         "ts": ts,
         "method": req.get("method") or "",
         "path": str(req.get("uri") or "").split("?")[0],
+        "raw": str(req.get("uri") or ""),                 # 원본(쿼리 포함) — 공격 페이로드 검사용
         "status": int(status),
         "ua": str(ua),
         "hdrs": tuple(str(k).lower() for k in headers),   # 헤더 이름만(값은 안 씀) — 의심 헤더 탐지용
@@ -246,6 +257,7 @@ def _parse_json(line):
         "ts": ts,
         "method": o.get("method") or "",
         "path": str(path).split("?")[0],
+        "raw": str(path),                                 # 원본(쿼리 포함) — 공격 페이로드 검사용
         "status": int(status),
         "ua": o.get("user_agent") or o.get("http_user_agent") or "",
     }
@@ -310,8 +322,22 @@ def _is_nf(e):
     return e["status"] == 404 or _is_offlimits(e)
 
 
+def _payload_hit(path):
+    """요청 경로·쿼리에 공격 페이로드(SQLi·XSS·경로순회·명령주입)가 있으면 그 종류, 없으면 ''."""
+    try:
+        p = urllib.parse.unquote(str(path or "")).lower()   # 인코딩 1회 풀고 소문자로
+    except Exception:  # noqa: BLE001
+        p = str(path or "").lower()
+    raw = str(path or "").lower()
+    for name, sigs in _PAYLOAD_SIG:
+        for sig in sigs:
+            if sig in p or sig in raw:
+                return name
+    return ""
+
+
 def _odd_flags(e):
-    """의심 헤더·비표준 메서드 — 한 번만 와도 의심할 요청의 특징 목록."""
+    """의심 헤더·비표준 메서드·공격 페이로드 — 한 번만 와도 의심할 요청의 특징 목록."""
     flags = []
     hdrs = e.get("hdrs") or ()
     for h in _SUSPICIOUS_HEADERS:
@@ -320,6 +346,9 @@ def _odd_flags(e):
     m = (e.get("method") or "").upper()
     if m and m not in _STD_METHODS:
         flags.append(f"비표준 메서드 {m}")
+    hit = _payload_hit(e.get("raw") or e.get("path"))   # 원본(쿼리 포함)에서 공격 문자열 검사
+    if hit:
+        flags.append(f"공격 페이로드 {hit}")
     return flags
 
 
@@ -671,11 +700,13 @@ def _is_suspicious(e):
 
 def _event_kind(e):
     """수상한 요청 한 건에 붙일 유형 이름
-    (우선순위: 의심 헤더 > 탐침 > 비표준 메서드 > 인증거부 > 없는주소 > 권한 밖 경로 > 도구).
+    (우선순위: 의심 헤더 > 공격 페이로드 > 탐침 > 비표준 메서드 > 인증거부 > 없는주소 > 권한 밖 경로 > 도구).
     이상한 메서드로 온 401 은 로그인 시도가 아니라 스캐너라서 인증거부보다 앞에 둔다."""
     flags = _odd_flags(e)
     if any(f.startswith("의심 헤더") for f in flags):
         return "의심 헤더"
+    if any(f.startswith("공격 페이로드") for f in flags):
+        return "공격 페이로드"
     if is_probe_path(e["path"]):
         return "탐침경로"
     if flags:
@@ -693,7 +724,7 @@ def _event_kind(e):
 
 def _severity(kind):
     """유형 → 심각도(위험/경고). 탐침·인증거부는 명백히 악의적 → 위험."""
-    return "위험" if kind in ("탐침경로", "인증거부", "의심 헤더") else "경고"
+    return "위험" if kind in ("탐침경로", "인증거부", "의심 헤더", "공격 페이로드") else "경고"
 
 
 def recommend(ip, path, status, ua, kind):
@@ -719,6 +750,11 @@ def recommend(ip, path, status, ua, kind):
                     "요청이 앱까지 가지 않았습니다.")
         actions.append("추가 조치는 필요 없습니다. 앞단 거절 규칙이 제대로 작동하고 있다는 뜻입니다.")
         actions.append("같은 IP가 계속 반복하면 IP 차단을 고려하세요(반복 공격자).")
+    elif kind == "공격 페이로드":
+        headline = ("요청 안에 공격 문자열(SQL 인젝션·XSS·경로 순회·명령 주입)이 담긴 직접 공격이에요. "
+                    "데이터 유출·변조·서버 장악을 노려요.")
+        actions.append("앱이 입력을 그대로 쿼리·명령·HTML 에 쓰지 않는지(파라미터 바인딩·이스케이프) 즉시 점검.")
+        actions.append("성공 응답(2xx)을 받았다면 침해 가능성 — 해당 데이터·로그·파일 변경 여부를 확인하고 이 IP 를 차단.")
     elif kind == "의심 헤더":
         headline = ("프레임워크 취약점 공격 시도(예: Next.js 'Next-Action' 헤더를 쓰는 React2Shell 류). "
                     "원격 코드 실행을 노리는 위험한 요청.")
@@ -3601,6 +3637,7 @@ function renderHistory(){
 
 // 유형별 '이게 어떤 공격인지' 쉬운 한 줄 설명 (처음 보는 사람도 알게)
 var KIND_DESC = {
+  '공격 페이로드': '요청 안에 공격 문자열(SQL 인젝션·XSS·경로 순회·명령 주입)을 담아 직접 노린 거예요. 성공하면 데이터 유출·서버 장악으로 이어질 수 있는 위험한 공격이에요.',
   '탐침경로': '.env·관리자 페이지처럼 숨은 주소를 콕 집어 찔러본 거예요. 뭔가 열려 있나 떠보는 전형적인 스캔이에요.',
   '인증거부': '로그인이나 권한이 필요한 곳에 들어가려다 거부당한 거예요. 같은 IP가 반복하면 비밀번호 추측(무차별 대입)일 수 있어요.',
   '의심 헤더': '프레임워크 취약점을 노리는 특수한 요청(헤더)이에요. 서버에서 코드를 몰래 실행시키려는 위험한 유형이에요.',
