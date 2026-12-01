@@ -2497,7 +2497,7 @@ _DASHBOARD_HTML = """<!doctype html>
   .hscroll { max-height:46vh; overflow:auto; border:1px solid var(--border); border-radius:8px; }
   #dist { padding:0 20px; }
   #dist .d { background:var(--dist-bg); border:1px solid var(--dist-bd); color:var(--dist-fg);
-             border-radius:8px; padding:10px 12px; margin-bottom:10px; font-size:14px; }
+             border-radius:8px; padding:9px 12px; margin:8px 0 0; font-size:13px; }
   .wrap { padding:8px 20px 28px; }
   h2 { font-size:12px; color:var(--faint); font-weight:600; letter-spacing:.04em;
        text-transform:uppercase; margin:18px 4px 10px; }
@@ -2561,13 +2561,15 @@ _DASHBOARD_HTML = """<!doctype html>
   .badge.in { background:rgba(88,166,255,.15); color:var(--accent); margin-left:6px; font-weight:600; }
   td.when { white-space:nowrap; }
   td.when .day { color:var(--muted); margin-right:4px; }
-  /* 차단된 IP 띠(되돌리기 버튼 포함) */
-  #blocked { padding:0 20px; }
-  .bstrip { background:var(--bdg-d-bg); border:1px solid var(--bdg-d-fg); border-radius:8px;
-            padding:9px 12px; margin-bottom:10px; font-size:13px;
-            display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
-  .blab { color:var(--bdg-d-fg); font-weight:600; }
-  .bchip { background:var(--panel); border:1px solid var(--border2); border-radius:16px;
+  /* 관리 정보(차단·신뢰) 한 줄 — 덜 눈에 띄게 */
+  .manage { margin:8px 20px 0; padding:8px 12px; background:var(--panel); border:1px solid var(--border);
+            border-radius:9px; display:flex; flex-wrap:wrap; gap:14px; align-items:center; font-size:12.5px; }
+  .manage:empty { display:none; }
+  .mgrp { display:inline-flex; flex-wrap:wrap; gap:7px; align-items:center; }
+  .mlab { font-weight:700; }
+  .mlab.blk { color:var(--danger); }
+  .mlab.tru { color:var(--green); }
+  .bchip { background:var(--inset); border:1px solid var(--border2); border-radius:16px;
            padding:3px 6px 3px 11px; font-family:ui-monospace,Consolas,monospace; font-size:12.5px;
            display:inline-flex; align-items:center; gap:7px; }
   .bchip button { background:var(--btn-bg); color:var(--btn-fg); border:1px solid var(--border2);
@@ -2694,13 +2696,13 @@ _DASHBOARD_HTML = """<!doctype html>
   /* 앞단(Caddy)에서 거절된 공격 표시 */
   .badge.edge { background:rgba(46,160,67,.15); color:var(--green); border:1px solid rgba(46,160,67,.4);
                 font-weight:700; white-space:nowrap; }
-  /* 공격 IP 출처 꼬리표 — 종류별 색 */
-  .where { display:inline-block; margin-left:6px; padding:1px 8px; border-radius:10px; vertical-align:1px;
+  /* 공격 IP 출처 꼬리표 — 차분하게(테두리 없이 옅은 배경, 글자색으로만 구분) */
+  .where { display:inline-block; margin-left:6px; padding:1px 7px; border-radius:9px; vertical-align:1px;
            font:600 10.5px "Pretendard","Segoe UI",system-ui,sans-serif; white-space:nowrap;
-           background:var(--btn-bg); color:var(--muted); border:1px solid var(--border2); }
-  .where.k-cloud   { color:#d2a8ff; background:rgba(163,113,247,.12); border-color:rgba(163,113,247,.45); }
-  .where.k-scanner { color:#79c0ff; background:rgba(88,166,255,.10);  border-color:rgba(88,166,255,.40); }
-  .where.k-isp     { color:#56d4dd; background:rgba(57,197,207,.10);  border-color:rgba(57,197,207,.40); }
+           background:rgba(255,255,255,.05); color:var(--muted); }
+  .where.k-cloud   { color:#b89cf0; }
+  .where.k-scanner { color:#79b2e8; }
+  .where.k-isp     { color:#5fc6cd; }
   :root[data-theme="light"] .where.k-cloud   { color:#8250df; }
   :root[data-theme="light"] .where.k-scanner { color:#0969da; }
   :root[data-theme="light"] .where.k-isp     { color:#1b7c83; }
@@ -2838,8 +2840,7 @@ _DASHBOARD_HTML = """<!doctype html>
   <div id="hidenote" class="hidenote"></div>
   <div id="persist"></div>
   <div id="dist"></div>
-  <div id="blocked"></div>
-  <div id="trusted"></div>
+  <div id="manage"></div>
 
   <div class="wrap">
     <h2>종류별로 보기</h2>
@@ -2953,8 +2954,7 @@ function render(d){
   IPINFO = d.ipinfo || {}; IP_LOOKUP = !!d.ip_lookup;
   renderTop(d);
   renderLamp(d);
-  renderBlocked();
-  renderTrusted();
+  renderManage();
   renderFilters();
   renderRows();
 }
@@ -3137,29 +3137,23 @@ function renderTop(d){
 }
 
 // 신뢰(오탐) IP 띠 — 각 IP 옆에 '다시 탐지'(되돌리기) 버튼
-function renderTrusted(){
-  var el = document.getElementById('trusted');
-  if(!TRUSTED.length){ el.innerHTML = ''; return; }
-  el.innerHTML = '<div class="tstrip"><span class="tlab">✅ 신뢰 IP · 오탐 처리 ('
-    + TRUSTED.length + ')</span>'
-    + TRUSTED.map(function(ip){
-        return '<span class="bchip">' + esc(ip)
-          + '<button onclick="untrustIp(&#39;' + esc(ip) + '&#39;)">다시 탐지</button></span>';
-      }).join('')
-    + '</div>';
-}
-
-// 차단된 IP 띠 — 각 IP 옆에 '해제'(되돌리기) 버튼
-function renderBlocked(){
-  var el = document.getElementById('blocked');
-  if(!BLOCKED.length){ el.innerHTML = ''; return; }
-  el.innerHTML = '<div class="bstrip"><span class="blab">🚫 차단된 IP ('
-    + BLOCKED.length + ')</span>'
-    + BLOCKED.map(function(ip){
-        return '<span class="bchip">' + esc(ip)
-          + '<button onclick="unblockIp(&#39;' + esc(ip) + '&#39;)">해제</button></span>';
-      }).join('')
-    + '</div>';
+// 관리 정보(차단·신뢰)를 한 줄로 합쳐 — 덜 중요한 정보라 공간을 적게
+function renderManage(){
+  var el = document.getElementById('manage'); if(!el){ return; }
+  if(!BLOCKED.length && !TRUSTED.length){ el.className = ''; el.innerHTML = ''; return; }
+  el.className = 'manage';
+  var parts = '';
+  if(BLOCKED.length){
+    parts += '<span class="mgrp"><span class="mlab blk">🚫 차단 ' + BLOCKED.length + '</span>'
+      + BLOCKED.map(function(ip){ return '<span class="bchip">' + esc(ip)
+          + '<button onclick="unblockIp(&#39;' + esc(ip) + '&#39;)">해제</button></span>'; }).join('') + '</span>';
+  }
+  if(TRUSTED.length){
+    parts += '<span class="mgrp"><span class="mlab tru">✅ 신뢰 ' + TRUSTED.length + '</span>'
+      + TRUSTED.map(function(ip){ return '<span class="bchip">' + esc(ip)
+          + '<button onclick="untrustIp(&#39;' + esc(ip) + '&#39;)">다시 탐지</button></span>'; }).join('') + '</span>';
+  }
+  el.innerHTML = parts;
 }
 
 // 종류별 보기 탭 — 현재 타임라인에서 유형별 개수를 세어 버튼으로
