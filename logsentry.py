@@ -2743,8 +2743,11 @@ _DASHBOARD_HTML = """<!doctype html>
   /* 공격 지도 */
   .geowrap { }
   .gmap { display:block; background:var(--inset); border:1px solid var(--rowline); border-radius:10px; }
-  .gocean { fill:var(--inset); }
-  .ggrid { stroke:var(--rowline); stroke-width:1; opacity:.6; }
+  .gocean { fill:#0a1522; }
+  .gland { fill:#1b2b3d; stroke:#2c4157; stroke-width:1; }
+  :root[data-theme="light"] .gocean { fill:#dbe8f5; }
+  :root[data-theme="light"] .gland { fill:#c3d4e4; stroke:#a9bdd0; }
+  .ggrid { stroke:#2a3a4d; stroke-width:1; opacity:.35; }
   .garc { fill:none; stroke:var(--warn); stroke-width:1.4; opacity:.45; stroke-linecap:round; }
   .gdot { fill:#ffd36b; filter:drop-shadow(0 0 3px var(--warn)); }
   .gsrc { fill:var(--warn); }
@@ -3018,6 +3021,14 @@ function openGeoMap(){
     '<div id="geomap" class="geowrap"></div>', true);
   renderGeo(document.getElementById('geomap'));
 }
+// 대륙 윤곽(거친 근사) — 지도 느낌을 주는 배경. [경도,위도] 꼭짓점.
+var CONTINENTS = [
+  [[-165,60],[-150,68],[-120,68],[-95,62],[-82,62],[-72,47],[-70,44],[-80,25],[-97,18],[-106,23],[-123,38],[-130,50],[-165,60]],   // 북미
+  [[-80,9],[-62,10],[-50,0],[-35,-8],[-40,-23],[-58,-35],[-72,-50],[-75,-20],[-82,-4],[-80,9]],                                    // 남미
+  [[-10,36],[0,44],[12,44],[28,46],[40,38],[48,30],[43,12],[50,12],[42,-2],[40,-16],[25,-34],[18,-34],[9,-18],[8,4],[-8,5],[-17,14],[-16,22],[-10,30],[-10,36]],  // 유럽+아프리카
+  [[42,38],[55,52],[70,55],[100,55],[128,54],[143,50],[140,34],[122,30],[108,21],[95,13],[80,8],[70,20],[55,25],[46,34],[42,38]],   // 아시아
+  [[113,-22],[130,-12],[145,-14],[153,-28],[146,-38],[130,-32],[115,-34],[113,-22]],                                                // 호주
+];
 function renderGeo(host){
   if(!host){ return; }
   var geo = (DASH && DASH.geo) || [];
@@ -3028,6 +3039,9 @@ function renderGeo(host){
     host.innerHTML = '<div class="hempty">아직 나라별 공격 데이터가 없어요. 출처 조회(설정 ip_lookup)가 켜져 있어야 나라가 보여요.</div>';
     return;
   }
+  var land = CONTINENTS.map(function(poly){
+    return '<polygon class="gland" points="' + poly.map(function(p){ return gx(p[0]) + ',' + gy(p[1]); }).join(' ') + '"/>';
+  }).join('');
   var grid = '', lon, lat;
   for(lon = -150; lon <= 150; lon += 30){ grid += '<line class="ggrid" x1="' + gx(lon) + '" y1="0" x2="' + gx(lon) + '" y2="' + H + '"/>'; }
   for(lat = -60; lat <= 60; lat += 30){ grid += '<line class="ggrid" x1="0" y1="' + gy(lat) + '" x2="' + W + '" y2="' + gy(lat) + '"/>'; }
@@ -3050,7 +3064,7 @@ function renderGeo(host){
     + '<circle class="gtgt" cx="' + sx + '" cy="' + sy + '" r="5"/>'
     + '<text class="gtlab" x="' + sx + '" y="' + (sy + 20) + '" text-anchor="middle">한국 (우리 서버)</text>';
   host.innerHTML = '<svg class="gmap" viewBox="0 0 ' + W + ' ' + H + '" width="100%">'
-    + '<rect x="0" y="0" width="' + W + '" height="' + H + '" class="gocean"/>' + grid + arcs + pts + tgt + '</svg>';
+    + '<rect x="0" y="0" width="' + W + '" height="' + H + '" class="gocean"/>' + land + grid + arcs + pts + tgt + '</svg>';
 }
 // 차단 추천 — 여러 날 반복한 '확실한 공격자'만 근거와 함께(실제 차단은 사람이 누름)
 var CANDS = [], REC_OPEN = false;
