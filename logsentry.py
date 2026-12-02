@@ -2413,15 +2413,16 @@ _DASHBOARD_HTML = """<!doctype html>
 <style>
   :root {
     color-scheme: dark;
-    --bg:#0d1117; --panel:#161b22; --inset:#0d1117; --codebg:#010409;
-    --border:#222b36; --border2:#30363d; --rowline:#1c232c;
-    --text:#e6edf3; --muted:#8b949e; --faint:#6e7681;
-    --hover:#1c2330; --stripe:#12171e; --accent:#58a6ff; --mono:#adbac7;
-    --dist-bg:#1b1120; --dist-bd:#3d2340; --dist-fg:#e6b3ff;
-    --danger:#f85149; --warn:#d29922; --green:#2ea043;
-    --bdg-d-bg:#3d1518; --bdg-d-fg:#ff7b72; --bdg-w-bg:#3a2d10; --bdg-w-fg:#e3b341;
-    --disc-bg:#1b1813; --disc-bd:#3a2d10; --disc-fg:#e3b341;
-    --cmd-fg:#7ee787; --btn-bg:#21262d; --btn-fg:#c9d1d9; --overlay:rgba(0,0,0,.6);
+    /* 홀로그램 1단계 — 딥네이비 + 네온 시안 액센트(SOC 관제 콘솔) */
+    --bg:#06111c; --panel:#0e2234; --inset:#081826; --codebg:#030c16;
+    --border:#143348; --border2:#1b4863; --rowline:#102839;
+    --text:#dbeafc; --muted:#7fa0b8; --faint:#587890;
+    --hover:#0f2a3e; --stripe:#0a1d2c; --accent:#3fd0e6; --mono:#a9c7da;
+    --dist-bg:#161a2e; --dist-bd:#2e3a63; --dist-fg:#b7c3ff;
+    --danger:#ff5a4d; --warn:#ffa63d; --green:#35d07f;
+    --bdg-d-bg:#3a1620; --bdg-d-fg:#ff8178; --bdg-w-bg:#33280f; --bdg-w-fg:#ffbf52;
+    --disc-bg:#15200f; --disc-bd:#33450f; --disc-fg:#ffbf52;
+    --cmd-fg:#5ef2c0; --btn-bg:#10293c; --btn-fg:#c4ddec; --overlay:rgba(2,8,16,.66);
   }
   :root[data-theme="light"] {
     color-scheme: light;
@@ -2645,8 +2646,16 @@ _DASHBOARD_HTML = """<!doctype html>
   :root { --radius:10px; }
   body { font-family:"Pretendard","Segoe UI",system-ui,sans-serif;
          background:
-           radial-gradient(900px 500px at 88% -8%, rgba(88,166,255,.06), transparent 60%),
-           var(--bg); background-attachment:fixed; }
+           radial-gradient(1100px 600px at 85% -10%, rgba(63,208,230,.10), transparent 60%),
+           radial-gradient(900px 500px at 10% 110%, rgba(63,208,230,.05), transparent 60%),
+           linear-gradient(180deg, #081a2a 0%, var(--bg) 60%); background-attachment:fixed; }
+  /* 관제 화면 느낌 — 아주 옅은 격자(어두운 테마에서만) */
+  :root:not([data-theme="light"]) body::before {
+    content:""; position:fixed; inset:0; pointer-events:none; z-index:0; opacity:.5;
+    background-image:linear-gradient(rgba(63,208,230,.04) 1px, transparent 1px),
+                     linear-gradient(90deg, rgba(63,208,230,.04) 1px, transparent 1px);
+    background-size:44px 44px; }
+  body > * { position:relative; z-index:1; }
   /* 헤더: 아래 얇은 그라데이션 포인트 라인 */
   header { position:relative; }
   header::after { content:""; position:absolute; left:0; right:0; bottom:-1px; height:2px;
@@ -2679,6 +2688,31 @@ _DASHBOARD_HTML = """<!doctype html>
   td.st { font-variant-numeric:tabular-nums; }
   /* Top 패널: 막대에 은은한 그라데이션 */
   .panel { box-shadow:0 1px 0 rgba(0,0,0,.15); }
+  /* ── 홀로그램 2·3단계: 유리 패널 + 네온 글로우 (어두운 테마에서만) ── */
+  :root:not([data-theme="light"]) .tile,
+  :root:not([data-theme="light"]) .panel {
+    background:rgba(14,34,52,.60); backdrop-filter:blur(7px); -webkit-backdrop-filter:blur(7px);
+    border-color:rgba(63,208,230,.20);
+    box-shadow:0 6px 22px rgba(0,0,0,.35), inset 0 1px 0 rgba(63,208,230,.06); }
+  :root:not([data-theme="light"]) .modal {
+    background:rgba(11,28,43,.88); backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px);
+    border-color:rgba(63,208,230,.25); box-shadow:0 0 40px rgba(63,208,230,.08), 0 24px 70px rgba(0,0,0,.6); }
+  :root:not([data-theme="light"]) .lamp,
+  :root:not([data-theme="light"]) .trendwrap,
+  :root:not([data-theme="light"]) .hidenote,
+  :root:not([data-theme="light"]) .manage { background:rgba(14,34,52,.55); backdrop-filter:blur(6px); }
+  /* 숫자·심각도 글로우 — 강조 요소에만(본문은 또렷하게 유지) */
+  :root:not([data-theme="light"]) .tile.danger .n { text-shadow:0 0 14px rgba(255,90,77,.55); }
+  :root:not([data-theme="light"]) .tile.warn .n { text-shadow:0 0 14px rgba(255,166,61,.5); }
+  :root:not([data-theme="light"]) .tile .n { text-shadow:0 0 12px rgba(63,208,230,.28); }
+  :root:not([data-theme="light"]) .kpill.alert { box-shadow:0 0 9px rgba(255,90,77,.28); }
+  :root:not([data-theme="light"]) .kpill.watch { box-shadow:0 0 9px rgba(255,166,61,.22); }
+  :root:not([data-theme="light"]) .dot { box-shadow:0 0 8px currentColor; }
+  /* 버튼 — 누르면/올리면 네온으로 */
+  :root:not([data-theme="light"]) .tbtn:hover,
+  :root:not([data-theme="light"]) .lbtn:hover,
+  :root:not([data-theme="light"]) .actbtn:hover { box-shadow:0 0 12px rgba(63,208,230,.35); }
+  :root:not([data-theme="light"]) .tile.clk:hover { box-shadow:0 0 18px rgba(63,208,230,.25), 0 6px 22px rgba(0,0,0,.4); }
   .prow .bar { background:linear-gradient(90deg, var(--stripe), transparent); }
   .prow.alert .bar { background:linear-gradient(90deg, var(--bdg-d-bg), transparent); }
   .prow:hover { background:var(--hover); }
