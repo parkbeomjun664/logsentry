@@ -2710,6 +2710,10 @@ _DASHBOARD_HTML = """<!doctype html>
   .hidenote { color:var(--muted); font-size:12.5px; margin:8px 20px 0; padding:9px 13px;
               background:var(--panel); border:1px solid var(--border); border-radius:9px; }
   .hidenote:empty { display:none; }
+  .morebtn { margin:8px 20px 0; padding:6px 12px; background:transparent; color:var(--muted);
+             border:1px dashed var(--border2); border-radius:8px; font-size:12px; cursor:pointer; display:block; }
+  .morebtn:hover { border-color:var(--accent); color:var(--accent); }
+  .morebtn .msub { color:var(--faint); margin-left:8px; font-size:11px; }
   .persist { margin:8px 20px 0; padding:10px 14px; background:var(--disc-bg); border:1px solid var(--disc-bd); border-radius:9px; }
   .persist .phead { font-size:13px; color:var(--disc-fg); font-weight:700; margin-bottom:8px; }
   .persist .psub { color:var(--muted); font-weight:400; font-size:11.5px; }
@@ -2842,10 +2846,13 @@ _DASHBOARD_HTML = """<!doctype html>
   </div>
 
   <div id="toppanels" class="toppanels"></div>
-  <div id="hidenote" class="hidenote"></div>
   <div id="persist"></div>
   <div id="dist"></div>
-  <div id="manage"></div>
+  <button id="moreBtn" class="morebtn" onclick="toggleMore()" style="display:none"></button>
+  <div id="moreWrap" class="morewrap" style="display:none">
+    <div id="hidenote" class="hidenote"></div>
+    <div id="manage"></div>
+  </div>
 
   <div class="wrap">
     <h2>종류별로 보기</h2>
@@ -2960,6 +2967,7 @@ function render(d){
   renderTop(d);
   renderLamp(d);
   renderManage();
+  updateMore();
   renderFilters();
   renderRows();
 }
@@ -3134,6 +3142,25 @@ function renderTop(d){
 }
 
 // 신뢰(오탐) IP 띠 — 각 IP 옆에 '다시 탐지'(되돌리기) 버튼
+// 위협 신호(끈질긴 공격자·분산 스캔)만 항상 보이고, 나머지 안내(사내 제외·차단/신뢰)는 접는다
+var MORE_OPEN = false;
+(function(){ try { MORE_OPEN = localStorage.getItem('ls-more') === '1'; } catch(e){} })();
+function updateMore(){
+  var btn = document.getElementById('moreBtn'), wrap = document.getElementById('moreWrap');
+  if(!btn || !wrap){ return; }
+  var hn = document.getElementById('hidenote'), mg = document.getElementById('manage');
+  var has = (hn && hn.innerHTML) || (mg && mg.innerHTML);   // 접이식 안에 보여줄 게 있나
+  if(!has){ btn.style.display = 'none'; wrap.style.display = 'none'; return; }
+  btn.style.display = '';
+  wrap.style.display = MORE_OPEN ? '' : 'none';
+  btn.innerHTML = (MORE_OPEN ? '▾ 상태·관리 접기' : '▸ 상태·관리 보기')
+    + '<span class="msub">사내 제외 · 차단 · 신뢰</span>';
+}
+function toggleMore(){
+  MORE_OPEN = !MORE_OPEN;
+  try { localStorage.setItem('ls-more', MORE_OPEN ? '1' : '0'); } catch(e){}
+  updateMore();
+}
 // 관리 정보(차단·신뢰)를 한 줄로 합쳐 — 덜 중요한 정보라 공간을 적게
 function renderManage(){
   var el = document.getElementById('manage'); if(!el){ return; }
