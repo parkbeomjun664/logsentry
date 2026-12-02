@@ -3050,8 +3050,20 @@ function renderGeo(host){
   var grid = '', lon, lat;
   for(lon = -150; lon <= 150; lon += 30){ grid += '<line class="ggrid" x1="' + gx(lon) + '" y1="0" x2="' + gx(lon) + '" y2="' + H + '"/>'; }
   for(lat = -60; lat <= 60; lat += 30){ grid += '<line class="ggrid" x1="0" y1="' + gy(lat) + '" x2="' + W + '" y2="' + gy(lat) + '"/>'; }
-  var top = geo.slice(0, 12), maxc = top[0].count || 1, arcs = '', pts = '';
-  top.forEach(function(g, gi){
+  var top = geo.slice(0, 12), maxc = top[0].count || 1, arcs = '', pts = '', labels = '';
+  // 라벨 겹침 회피 — 글자 폭을 재서 이미 놓인 라벨과 안 겹치는 자리를 찾는다
+  var placed = [];
+  function wof(t){ var w = 0; for(var i = 0; i < t.length; i++){ w += t.charCodeAt(i) > 0x2000 ? 10.5 : 6.5; } return w; }
+  function hit(a, b){ return !(a.x2 < b.x1 || a.x1 > b.x2 || a.y2 < b.y1 || a.y1 > b.y2); }
+  function place(cx, cy, w, anc){
+    var x1 = anc === 'middle' ? cx - w / 2 : (anc === 'end' ? cx - w : cx);
+    var box = { x1: x1 - 2, y1: cy - 12, x2: x1 + w + 2, y2: cy + 3 };
+    for(var i = 0; i < placed.length; i++){ if(hit(box, placed[i])){ return null; } }
+    return box;
+  }
+  // 한국(타겟) 라벨은 먼저 자리 확보
+  placed.push({ x1: sx - wof('한국 (우리 서버)') / 2 - 2, y1: sy + 8, x2: sx + wof('한국 (우리 서버)') / 2 + 2, y2: sy + 24 });
+  top.forEach(function(g){
     var x1 = gx(g.lon), y1 = gy(g.lat);
     var mx = (x1 + sx) / 2, my = (y1 + sy) / 2 - Math.abs(x1 - sx) * 0.22 - 24;   // 위로 띄운 곡선
     var d = 'M' + x1 + ' ' + y1 + ' Q' + mx.toFixed(1) + ' ' + my.toFixed(1) + ' ' + sx + ' ' + sy;
@@ -3059,12 +3071,21 @@ function renderGeo(host){
     arcs += '<path class="garc" d="' + d + '"/>'
       + '<circle class="gdot" r="3.2"><animateMotion dur="' + dur + 's" repeatCount="indefinite" path="' + d + '"/></circle>';
     var r = 3 + Math.round(Math.min(g.count / maxc, 1) * 4);
-    // 라벨이 겹치지 않게 번갈아 위/아래로
-    var up = (gi % 2 === 0);
-    var ly = up ? (y1 - r - 5) : (y1 + r + 13);
-    pts += '<circle class="gsrc" cx="' + x1 + '" cy="' + y1 + '" r="' + r + '"/>'
-      + '<text class="glab" x="' + x1 + '" y="' + ly.toFixed(1) + '" text-anchor="middle">' + esc(g.country_ko) + ' ' + g.count + '</text>';
+    pts += '<circle class="gsrc" cx="' + x1 + '" cy="' + y1 + '" r="' + r + '"><title>' + esc(g.country_ko) + ' · ' + g.count + '건</title></circle>';
+    var txt = g.country_ko + ' ' + g.count, w = wof(txt);
+    // 후보: 위 · 아래 · 더 위 · 더 아래 · 오른쪽 · 왼쪽 순으로 안 겹치는 자리
+    var cand = [[x1, y1 - r - 5, 'middle'], [x1, y1 + r + 13, 'middle'], [x1, y1 - r - 18, 'middle'],
+                [x1, y1 + r + 26, 'middle'], [x1 + r + 6, y1 + 4, 'start'], [x1 - r - 6, y1 + 4, 'end']];
+    for(var c = 0; c < cand.length; c++){
+      var box = place(cand[c][0], cand[c][1], w, cand[c][2]);
+      if(box){
+        placed.push(box);
+        labels += '<text class="glab" x="' + cand[c][0].toFixed(1) + '" y="' + cand[c][1].toFixed(1) + '" text-anchor="' + cand[c][2] + '">' + esc(txt) + '</text>';
+        break;
+      }   // 자리가 없으면 라벨 생략(점 hover 로 확인) — 겹쳐서 안 보이는 것보다 낫다
+    }
   });
+  pts += labels;
   var tgt = '<circle class="gpulse" cx="' + sx + '" cy="' + sy + '" r="5"><animate attributeName="r" values="5;26" dur="1.8s" repeatCount="indefinite"/><animate attributeName="opacity" values="0.7;0" dur="1.8s" repeatCount="indefinite"/></circle>'
     + '<circle class="gtgt" cx="' + sx + '" cy="' + sy + '" r="5"/>'
     + '<text class="gtlab" x="' + sx + '" y="' + (sy + 20) + '" text-anchor="middle">한국 (우리 서버)</text>';
