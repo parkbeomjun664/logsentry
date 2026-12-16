@@ -1618,6 +1618,69 @@ class TestBackup(unittest.TestCase):
             L._BACKUP = before; os.remove(p)
 
 
+class TestDbOverview(unittest.TestCase):
+    """[v3.20] 로그 교체(roll)에도 누적 숫자가 안 사라지게 — 카드·Top·유형·추이·오늘을 DB 에서 센다."""
+
+    def setUp(self):
+        fd, self.p = tempfile.mkstemp(suffix=".db"); os.close(fd)
+        self.conn = open_db(self.p)
+        self.now = datetime(2026, 12, 16, 10, 30, 0)
+        def ins(ip, dt, path="/x", st=404, kind="없는 주소"):
+            self.conn.execute("INSERT INTO intrusion(ts,ip,path,status,kind,severity,seen_at) VALUES(?,?,?,?,?,?,?)",
+                              (dt.isoformat(), ip, path, st, kind, "경고", "x"))
+        n = self.now
+        for k in range(5): ins("45.33.0.9", n - timedelta(days=20, minutes=k), "/.env", 404, "탐침경로")  # 옛 로그(교체 전)
+        for k in range(3): ins("27.100.38.10", n - timedelta(hours=1, minutes=k), "/", 403, "의심 헤더")  # 오늘
+        ins("8.8.4.4", n - timedelta(days=3))                       # 3일 전
+        for k in range(4): ins("192.168.10.1", n - timedelta(minutes=k))   # 사내 → 빠짐
+        ins("1.1.1.1", n - timedelta(minutes=1))                    # 신뢰 IP 로 뺄 것
+        ins("9.9.9.9", n - timedelta(minutes=2))
+        self.conn.execute("UPDATE intrusion SET deleted=1 WHERE ip='9.9.9.9'")   # 삭제함 → 빠짐
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close(); os.remove(self.p)
+
+    def test_counts_survive_log_roll(self):
+        o = logsentry.db_overview(self.conn, trusted={"1.1.1.1"}, now=self.now)
+        self.assertEqual(o["attempt_count"], 9)                     # 5(옛 로그)+3+1 — 사내·신뢰·삭제 빠짐
+        self.assertTrue(o["db_since"].startswith("2026-11-26"))     # 첫 기록 날짜(20일 전)
+        self.assertEqual(o["top_ips"][0], {"ip": "45.33.0.9", "count": 5, "level": "", "score": 0})
+        self.assertEqual(o["top_paths"][0], {"path": "/.env", "count": 5})
+        self.assertEqual(dict((x["kind"], x["count"]) for x in o["kind_counts"]),
+                         {"탐침경로": 5, "의심 헤더": 3, "없는 주소": 1})
+
+    def test_trends_and_today(self):
+        o = logsentry.db_overview(self.conn, trusted={"1.1.1.1"}, now=self.now)
+        self.assertEqual(len(o["trend7"]), 7)
+        self.assertEqual(o["trend7"][-1], {"label": "12/16", "hour": "2026-12-16", "count": 3})
+        self.assertEqual(sum(x["count"] for x in o["trend7"]), 4)    # 20일 전은 7일 밖
+        self.assertEqual(len(o["trend"]), 24)
+        self.assertEqual(o["trend"][-2]["count"], 3)                 # 09시대(1시간 전)
+        self.assertEqual(o["today"], {"date": "2026-12-16", "attempts": 3, "blocked": 3})
+
+    def test_level_and_internal_option(self):
+        o = logsentry.db_overview(self.conn, levels={"27.100.38.10": "alert"}, show_internal=True, now=self.now)
+        d = {x["ip"]: x for x in o["top_ips"]}
+        self.assertEqual(d["27.100.38.10"]["level"], "alert")      # 현재 로그 분석의 위험 표시 유지
+        self.assertEqual(d["192.168.10.1"]["count"], 4)            # show_internal 이면 사내도 셈
+        self.assertEqual(o["attempt_count"], 14)                    # 9 + 사내4 + 신뢰 안 줬으니 1.1.1.1 1
+
+    def test_geo_from_db(self):
+        o = logsentry.db_overview(self.conn, ipinfo={"45.33.0.9": {"country": "us"}}, now=self.now)
+        self.assertEqual([(g["cc"], g["count"]) for g in o["geo"]], [("US", 5)])
+
+    def test_empty_db(self):
+        fd, p = tempfile.mkstemp(suffix=".db"); os.close(fd)
+        c = open_db(p)
+        try:
+            o = logsentry.db_overview(c, now=self.now)
+            self.assertEqual((o["attempt_count"], o["db_since"], o["top_ips"]), (0, "", []))
+            self.assertEqual(o["today"]["attempts"], 0)
+        finally:
+            c.close(); os.remove(p)
+
+
 class TestPersistent(unittest.TestCase):
     """[v3.17] 느린 공격 탐지 — 여러 날에 걸쳐 조금씩 오는 IP."""
 

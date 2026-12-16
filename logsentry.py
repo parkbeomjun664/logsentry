@@ -2034,6 +2034,77 @@ def kind_counts(events):
     return [{"kind": k, "count": v} for k, v in c.most_common()]
 
 
+def db_overview(conn, trusted=None, ipinfo=None, levels=None, show_internal=False, now=None, top=6):
+    """[로그가 바뀌어도 안 사라지는 집계] 누적 숫자·Top·유형·추이·오늘·지도를 DB(침투 흔적)에서 센다.
+
+    왜: Caddy 는 접근 로그가 50MiB 가 되면 새 파일로 바꾼다(roll). '현재 로그 파일'로 세던 숫자는
+    그때마다 0부터 다시 시작해 "초기화된 것처럼" 보였다. DB 는 첫날부터 쌓여 있으므로 여기서 센다.
+    기준은 화면의 다른 숫자와 같다 — 삭제함·신뢰(오탐 처리)·사내/사설 IP 는 뺀다.
+    levels = {ip: 'alert'|'watch'} (현재 로그 분석 결과) — Top IP 막대의 '위험' 색 표시에만 쓴다.
+    """
+    now = (now or datetime.now()).replace(tzinfo=None)
+    trusted = set(trusted or ())
+    levels = levels or {}
+    per_ip = conn.execute(
+        "SELECT ip, COUNT(*) FROM intrusion WHERE COALESCE(deleted,0)=0 GROUP BY ip").fetchall()
+    # 뺄 IP(신뢰·사내)는 파이썬에서 고른다 — '사내인가' 판단(ipaddress)은 SQL 로 못 해서.
+    skip = [ip for ip, _ in per_ip
+            if not ip or ip in trusted or (not show_internal and _is_internal(ip))]
+    counts = {ip: c for ip, c in per_ip if ip not in set(skip)}
+    where = "COALESCE(deleted,0)=0"
+    if skip:
+        where += " AND ip NOT IN (" + ",".join("?" * len(skip)) + ")"
+
+    def q(sql, extra=()):
+        return conn.execute(sql.replace("{W}", where), tuple(skip) + tuple(extra)).fetchall()
+
+    since = q("SELECT MIN(ts) FROM intrusion WHERE {W} AND ts<>''")[0][0] or ""
+    top_ips = [{"ip": ip, "count": c, "level": levels.get(ip, ""), "score": 0}
+               for ip, c in sorted(counts.items(), key=lambda x: -x[1])[:top]]
+    top_paths = [{"path": p, "count": c} for p, c in
+                 q("SELECT path, COUNT(*) c FROM intrusion WHERE {W} GROUP BY path ORDER BY c DESC LIMIT ?", (top,))]
+    kinds = [{"kind": k or "요청", "count": c} for k, c in
+             q("SELECT kind, COUNT(*) c FROM intrusion WHERE {W} GROUP BY kind ORDER BY c DESC")]
+
+    # 추이 — ts 는 ISO 문자열(이 PC 시각)이라 앞 10글자=날짜, 앞 13글자=날짜+시.
+    day0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    by_day = dict(q("SELECT substr(ts,1,10) d, COUNT(*) FROM intrusion WHERE {W} AND ts>=? GROUP BY d",
+                    ((day0 - timedelta(days=6)).strftime("%Y-%m-%d"),)))
+    trend7 = []
+    for i in range(6, -1, -1):
+        d = day0 - timedelta(days=i)
+        trend7.append({"label": d.strftime("%m/%d"), "hour": d.strftime("%Y-%m-%d"),
+                       "count": by_day.get(d.strftime("%Y-%m-%d"), 0)})
+    hr0 = now.replace(minute=0, second=0, microsecond=0)
+    by_hr = dict(q("SELECT substr(ts,1,13) h, COUNT(*) FROM intrusion WHERE {W} AND ts>=? GROUP BY h",
+                   ((hr0 - timedelta(hours=23)).strftime("%Y-%m-%dT%H"),)))
+    trend24 = []
+    for i in range(23, -1, -1):
+        h = hr0 - timedelta(hours=i)
+        trend24.append({"label": h.strftime("%H"), "hour": h.strftime("%m-%d %H:00"),
+                        "count": by_hr.get(h.strftime("%Y-%m-%dT%H"), 0)})
+
+    day = now.strftime("%Y-%m-%d")
+    t = q("SELECT COUNT(*), SUM(CASE WHEN status BETWEEN 400 AND 498 THEN 1 ELSE 0 END)"
+          " FROM intrusion WHERE {W} AND ts LIKE ?", (day + "%",))[0]
+
+    # 공격 지도 — IP 별 건수 × 출처(나라)
+    ipinfo = ipinfo or {}
+    cc_count = Counter()
+    for ip, c in counts.items():
+        cc = str((ipinfo.get(ip) or {}).get("country") or "").upper()
+        if cc:
+            cc_count[cc] += c
+    geo = [{"cc": cc, "country_ko": _COUNTRY_KO.get(cc, cc), "count": n,
+            "lat": _COUNTRY_LL[cc][0], "lon": _COUNTRY_LL[cc][1]}
+           for cc, n in cc_count.most_common() if cc in _COUNTRY_LL]
+
+    return {"attempt_count": sum(counts.values()), "db_since": since,
+            "top_ips": top_ips, "top_paths": top_paths, "kind_counts": kinds,
+            "trend": trend24, "trend7": trend7, "geo": geo,
+            "today": {"date": day, "attempts": t[0] or 0, "blocked": t[1] or 0}}
+
+
 # ──────────────────────────────────────────────────────────────────────────
 # 알림 · 매일 요약 · 감시 상태 — "화면을 안 봐도 안심할 수 있게"
 #   · 즉시 알림: 사고 의심('뚫렸나?'), 사이트 응답 없음/복구, 로그 멈춤
@@ -2464,6 +2535,7 @@ _DASHBOARD_HTML = """<!doctype html>
   .tile.warn { border-top-color:var(--warn); }
   .tile .n { font-size:32px; font-weight:700; line-height:1; font-variant-numeric:tabular-nums; }
   .tile .l { font-size:12px; color:var(--muted); margin-top:8px; letter-spacing:.02em; }
+  .tile .bs { font-size:11px; color:var(--faint); margin-top:5px; font-variant-numeric:tabular-nums; }
   .tile.danger .n { color:var(--danger); }
   .tile.warn .n { color:var(--warn); }
   .tile.clk { cursor:pointer; transition:border-color .15s, transform .15s; }
@@ -2836,13 +2908,13 @@ _DASHBOARD_HTML = """<!doctype html>
 
   <div class="tiles">
     <div class="tile clk" onclick="tileClick('attempt')" title="클릭: 공격 요청 전체를 타임라인에서 보기">
-      <div class="n" id="attempt">0</div><div class="l">공격 요청(외부·누적) <span class="more">보기 ›</span></div></div>
+      <div class="n" id="attempt">0</div><div class="l">공격 요청(외부·누적) <span class="more">보기 ›</span></div><div class="bs" id="attemptBs"></div></div>
     <div class="tile warn clk" onclick="tileClick('watch')" title="클릭: 경고 단계 IP 목록">
-      <div class="n" id="warn">0</div><div class="l">경고 <span class="more">보기 ›</span></div></div>
+      <div class="n" id="warn">0</div><div class="l">경고 <span class="more">보기 ›</span></div><div class="bs lbs"></div></div>
     <div class="tile danger clk" onclick="tileClick('alert')" title="클릭: 위험 단계 IP 목록">
-      <div class="n" id="danger">0</div><div class="l">위험 <span class="more">보기 ›</span></div></div>
+      <div class="n" id="danger">0</div><div class="l">위험 <span class="more">보기 ›</span></div><div class="bs lbs"></div></div>
     <div class="tile clk" onclick="tileClick('all')" title="클릭: 공격 의심 IP 전체 목록">
-      <div class="n" id="ipc">0</div><div class="l">공격 의심 IP <span class="more">보기 ›</span></div></div>
+      <div class="n" id="ipc">0</div><div class="l">공격 의심 IP <span class="more">보기 ›</span></div><div class="bs lbs"></div></div>
   </div>
 
   <div id="toppanels" class="toppanels"></div>
@@ -2942,6 +3014,10 @@ function render(d){
   document.getElementById('warn').textContent    = d.watch_count;
   document.getElementById('danger').textContent  = d.alert_count;
   document.getElementById('ipc').textContent     = d.ip_count;
+  // 숫자의 '기준' — 누적은 DB(첫 기록부터), 경고·위험·의심 IP 는 현재 로그 파일(로그가 바뀌면 다시 셈)
+  document.getElementById('attemptBs').textContent = d.db_since ? ('DB 누적 · ' + String(d.db_since).slice(5, 10) + '부터') : '현재 로그 기준';
+  var lbs = d.log_since ? ('현재 로그 기준 · ' + String(d.log_since).slice(5, 16).replace('T', ' ') + '~') : '';
+  document.querySelectorAll('.tile .lbs').forEach(function(el){ el.textContent = lbs; });
 
   var dist = d.dist || [];
   renderPersistent(d.persistent || []);
@@ -4043,6 +4119,9 @@ def run_dashboard(a):
         while True:
             try:
                 events, _ = load_events(a.logfile, a.format)
+                # 현재 로그 파일이 언제부터인지(첫 시각) — 경고·위험 카드의 '기준' 표시용
+                _ts = [e["ts"] for e in events if e.get("ts")]
+                log_since = _iso(min(_ts, key=lambda t: t.timestamp())) if _ts else ""
                 with lock:
                     trusted = set(state["trusted"])          # 신뢰 IP 스냅샷
                 if trusted:
@@ -4080,6 +4159,12 @@ def run_dashboard(a):
                     fresh_incs = store_incidents(conn, incs)
                     payload["incidents"] = load_incidents(conn, open_only=True, limit=50)
                     payload["today"] = today_summary(events=events)   # 외부 기준(사내 제외)으로 신호등과 집계 일치
+                    # 누적 숫자·Top·유형·추이·오늘·지도 = DB 기준으로 덮어쓴다(로그가 바뀌어도 안 사라짐).
+                    # 경고·위험·의심 IP 는 '지금 위협 상태'라 현재 로그 분석 그대로 두고 기준 시각만 알린다.
+                    payload.update(db_overview(
+                        conn, trusted=trusted, ipinfo=ipcache,
+                        levels={r["ip"]: r["level"] for r in results}, show_internal=_SHOW_INTERNAL))
+                    payload["log_since"] = log_since
                     payload["persistent"] = persistent_attackers(conn, trusted=trusted)  # 느린 공격(여러 날 반복)
                     with lock:
                         blkset = set(state["blocked"])
