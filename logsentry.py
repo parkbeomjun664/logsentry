@@ -1229,8 +1229,23 @@ def _set_deleted(db_path, data, flag):
                         else f"{n}건을 복구했습니다.")}
 
 
+# 한 번에 '전부'를 지우는 요청은 확인 문구를 직접 입력해야만 받는다(화면을 우회한 요청도 거절).
+# 12-13 실사고: 확인창이 '타임라인의 기록'이라고만 말해 화면 정리인 줄 알고 눌렀다가 3주치 4,885건이 삭제함으로 감.
+BULK_CONFIRM = "전체 삭제"
+
+
+def _bulk_refused(data):
+    if str(data.get("confirm") or "").strip() != BULK_CONFIRM:
+        return {"ok": False, "count": 0,
+                "message": f"전체 처리는 확인 문구 '{BULK_CONFIRM}'를 입력해야 합니다."}
+    return None
+
+
 def delete_logs(db_path, data):
-    if data.get("scope") == "all":            # 타임라인 전체를 삭제함으로
+    if data.get("scope") == "all":            # 쌓인 기록 전부(DB 전체)를 삭제함으로
+        refused = _bulk_refused(data)
+        if refused:
+            return refused
         if not db_path or not os.path.exists(db_path):
             return {"ok": False, "count": 0, "message": "DB 없음"}
         try:
@@ -1296,6 +1311,10 @@ def purge_logs(db_path, data):
     """삭제함을 영구 삭제(복구 불가). scope='all' 이면 삭제함 비우기."""
     if not db_path or not os.path.exists(db_path):
         return {"ok": False, "count": 0, "message": "DB 없음"}
+    if data.get("scope") == "all":
+        refused = _bulk_refused(data)
+        if refused:
+            return refused
     try:
         conn = open_db(db_path)
         if data.get("scope") == "all":
@@ -2673,6 +2692,9 @@ _DASHBOARD_HTML = """<!doctype html>
   .cfb { padding:16px 20px; font-size:14px; line-height:1.6; }
   .cfb p { margin:0 0 8px; }
   .cfb .cf-warn { color:var(--danger); font-weight:600; margin-top:10px; }
+  .cfb .cf-type { width:100%; margin-top:6px; padding:7px 9px; border-radius:6px; font-size:13px;
+                  background:var(--inset); color:var(--text); border:1px solid var(--border2); }
+  .cfbtn:disabled { opacity:.4; cursor:not-allowed; }
   .cff { display:flex; justify-content:flex-end; gap:10px; padding:14px 20px; border-top:1px solid var(--border); }
   .cfbtn { border:none; border-radius:8px; padding:9px 18px; font-size:13.5px; font-weight:600; cursor:pointer; }
   .cfbtn.ghost { background:var(--btn-bg); color:var(--btn-fg); border:1px solid var(--border2); }
@@ -3471,8 +3493,20 @@ function askConfirm(opts){
     btn.className = 'cfbtn ' + (opts.danger ? 'danger' : 'go');
     btn.textContent = opts.confirmLabel || '확인';
     var armed = !opts.twoStep;
-    var finish = function(v){ ov.classList.remove('on'); btn.onclick = null; cancel.onclick = null; resolve(v); };
+    btn.disabled = false;
+    if(opts.typeWord){                               // 확인 문구를 직접 입력해야 버튼이 살아남(전체 삭제류)
+      armed = true;
+      document.getElementById('cf-body').innerHTML +=
+        '<p class="cf-warn">확인하려면 아래 칸에 <b>' + esc(opts.typeWord) + '</b> 라고 입력하세요.</p>'
+        + '<input id="cf-type" class="cf-type" autocomplete="off" placeholder="' + esc(opts.typeWord) + '">';
+      btn.disabled = true;
+      var inp = document.getElementById('cf-type');
+      inp.oninput = function(){ btn.disabled = (inp.value.trim() !== opts.typeWord); };
+      setTimeout(function(){ inp.focus(); }, 0);
+    }
+    var finish = function(v){ ov.classList.remove('on'); btn.onclick = null; cancel.onclick = null; btn.disabled = false; resolve(v); };
     btn.onclick = function(){
+      if(btn.disabled){ return; }
       if(!armed){ armed = true;
         btn.textContent = '한 번 더 확인 — ' + (opts.confirmLabel || '확인');
         document.getElementById('cf-body').innerHTML +=
@@ -3977,12 +4011,14 @@ function doDeleteLog(){
 }
 // 타임라인 전체 삭제(소프트) — 전부 삭제함으로. 되돌리기(전체 복구) 제공.
 function doDeleteAll(){
-  askConfirm({title:'전체 삭제', confirmLabel:'전체 삭제', danger:true, twoStep:true,
-    lines:['지금 타임라인의 모든 공격 기록을 목록에서 지웁니다.',
-           '삭제함으로 옮겨져 전체 복구할 수 있어요(영구 삭제 아님).']})
+  var since = (DASH && DASH.db_since) ? String(DASH.db_since).slice(0, 10) : '';
+  askConfirm({title:'전체 삭제', confirmLabel:'전체 삭제', danger:true, typeWord:'전체 삭제',
+    lines:['화면에 보이는 줄만이 아니라, ' + (since ? since + '부터 ' : '') + '쌓인 공격 기록 전부를 지웁니다.',
+           '누적 숫자·추이·끈질긴 공격자·차단 추천도 모두 0부터 다시 셉니다.',
+           '삭제함으로 옮겨져 전체 복구할 수 있어요(영구 삭제 아님). 몇 줄만 지우려면 줄을 골라 지우세요.']})
     .then(function(ok){
       if(!ok){ return; }
-      postJSON('/api/log/delete', {scope:'all'}).then(function(res){
+      postJSON('/api/log/delete', {scope:'all', confirm:'전체 삭제'}).then(function(res){
         showUndo((res.ok ? '✅ ' : '⚠ ') + (res.message || ''),
           res.ok ? function(){ postJSON('/api/log/restore', {scope:'all'}).then(function(){ tick(); }); } : null);
         afterAction();
@@ -4058,10 +4094,10 @@ function delPurgeOne(i){
   });
 }
 function delPurgeAll(){
-  askConfirm({title:'삭제함 비우기', confirmLabel:'영구 삭제', danger:true, twoStep:true,
-    lines:['삭제함의 모든 기록을 완전히 지웁니다.', '복구할 수 없습니다.']}).then(function(ok){
+  askConfirm({title:'삭제함 비우기', confirmLabel:'영구 삭제', danger:true, typeWord:'전체 삭제',
+    lines:['삭제함의 모든 기록을 완전히 지웁니다.', '복구할 수 없습니다 — 공격 증거가 영구히 사라집니다.']}).then(function(ok){
     if(!ok){ return; }
-    postJSON('/api/log/purge', {scope:'all'}).then(function(res){ showUndo((res.ok?'✅ ':'⚠ ')+(res.message||''), null); afterAction(); });
+    postJSON('/api/log/purge', {scope:'all', confirm:'전체 삭제'}).then(function(res){ showUndo((res.ok?'✅ ':'⚠ ')+(res.message||''), null); afterAction(); });
   });
 }
 document.addEventListener('keydown', function(e){ if(e.key === 'Escape') closeDetail(); });

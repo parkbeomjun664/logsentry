@@ -873,7 +873,7 @@ class TestLogDeleteRestore(unittest.TestCase):
         try:
             delete_logs(p, {"scope": "ip", "ip": "198.51.100.7"})
             self.assertEqual(len(load_deleted(p)["rows"]), 2)
-            r = purge_logs(p, {"scope": "all"})
+            r = purge_logs(p, {"scope": "all", "confirm": "전체 삭제"})
             self.assertEqual(r["count"], 2)
             self.assertEqual(len(load_deleted(p)["rows"]), 0)   # 삭제함 비워짐
             conn = open_db(p)
@@ -899,12 +899,29 @@ class TestLogDeleteRestore(unittest.TestCase):
     def test_delete_all(self):
         p = self._db()
         try:
-            r = delete_logs(p, {"scope": "all"})
+            r = delete_logs(p, {"scope": "all", "confirm": "전체 삭제"})
             self.assertEqual(r["count"], 5)
             conn = open_db(p); self.assertEqual(len(recent_intrusions(conn)), 0); conn.close()
             self.assertEqual(len(load_deleted(p)["rows"]), 5)
             restore_logs(p, {"scope": "all"})
             conn = open_db(p); self.assertEqual(len(recent_intrusions(conn)), 5); conn.close()
+        finally:
+            os.remove(p)
+
+    def test_bulk_needs_typed_confirm(self):
+        """12-13 실사고 재발 방지 — 확인 문구 없이 온 '전체 삭제'·'삭제함 비우기'는 거절, 아무것도 안 지움."""
+        p = self._db()
+        try:
+            for bad in ({"scope": "all"}, {"scope": "all", "confirm": "삭제"}, {"scope": "all", "confirm": ""}):
+                r = delete_logs(p, bad)
+                self.assertFalse(r["ok"]); self.assertEqual(r["count"], 0)
+            conn = open_db(p); self.assertEqual(len(recent_intrusions(conn)), 5); conn.close()   # 그대로
+            delete_logs(p, {"scope": "ip", "ip": "198.51.100.7"})
+            r = purge_logs(p, {"scope": "all"})
+            self.assertFalse(r["ok"])
+            self.assertEqual(len(load_deleted(p)["rows"]), 2)        # 삭제함도 그대로
+            # 한 IP·한 건 삭제처럼 범위가 좁은 조치는 문구 없이 그대로 된다
+            self.assertTrue(delete_logs(p, {"scope": "ip", "ip": "203.0.113.50"})["ok"])
         finally:
             os.remove(p)
 
