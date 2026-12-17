@@ -1039,8 +1039,18 @@ def _run_netsh(args):
     except subprocess.TimeoutExpired:
         return 1, "netsh 응답 시간 초과."
     raw = (r.stdout or b"") + b"\n" + (r.stderr or b"")
-    msg = raw.decode("cp949", "replace").strip() if os.name == "nt" else raw.decode("utf-8", "replace").strip()
-    return r.returncode, msg
+    return r.returncode, _decode_cmd_output(raw)
+
+
+def _decode_cmd_output(raw):
+    """명령 출력 바이트 → 글자. Windows 는 PC 설정에 따라 UTF-8 로도, 옛 한글(cp949)로도 내보낸다.
+    UTF-8 로 먼저 '엄격하게' 풀어 보고 안 되면 cp949 — 한글 cp949 바이트는 UTF-8 로 거의 안 풀려서 판별이 안전하다.
+    (예전엔 cp949 로만 풀어서, UTF-8 로 내보내는 운영 서버에서 '확인됨.' 이 '�숋�쐞�맜' 처럼 깨져 조치 기록에 남았다)"""
+    raw = raw or b""
+    try:
+        return raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return raw.decode("cp949", "replace").strip()
 
 
 def _audit(db_path, ip, action, result, detail):
@@ -1516,6 +1526,11 @@ _COUNTRY_KO = {
     "SA": "사우디아라비아", "PK": "파키스탄", "BD": "방글라데시", "KZ": "카자흐스탄", "CZ": "체코", "AT": "오스트리아",
     "BE": "벨기에", "DK": "덴마크", "NO": "노르웨이", "IE": "아일랜드", "PT": "포르투갈", "GR": "그리스", "HU": "헝가리",
     "EE": "에스토니아", "NG": "나이지리아", "KE": "케냐", "MN": "몽골", "KH": "캄보디아", "NZ": "뉴질랜드",
+    # 호스팅 업체가 등록지로 자주 쓰는 곳(실서버에서 AD 가 영어 코드 그대로 보여 추가)
+    "AD": "안도라", "VG": "영국령 버진아일랜드", "CY": "키프로스", "LU": "룩셈부르크", "IS": "아이슬란드",
+    "RS": "세르비아", "BY": "벨라루스", "GE": "조지아", "AM": "아르메니아", "MT": "몰타", "SK": "슬로바키아",
+    "SI": "슬로베니아", "HR": "크로아티아", "CO": "콜롬비아", "PE": "페루", "MA": "모로코", "AZ": "아제르바이잔",
+    "UZ": "우즈베키스탄", "NP": "네팔", "LK": "스리랑카",
 }
 # ARIN 은 나라 코드를 따로 안 주고 주소 글(label) 마지막 줄에 영어 나라 이름을 적는다
 _COUNTRY_EN = {"united states": "US", "canada": "CA", "puerto rico": "PR", "jamaica": "JM", "bahamas": "BS"}
@@ -1778,9 +1793,12 @@ def load_ipinfo(conn):
     out = {}
     for ip, data in conn.execute("SELECT ip, data FROM ip_info").fetchall():
         try:
-            out[ip] = json.loads(data)
+            d = json.loads(data)
         except (ValueError, TypeError):
             continue
+        if d.get("country"):                  # 나라 이름은 저장값 대신 지금 표로 다시 — 표에 나라를 더하면 옛 기록도 한글로
+            d["country_ko"] = _COUNTRY_KO.get(d["country"], d["country"])
+        out[ip] = d
     return out
 
 
@@ -2087,6 +2105,10 @@ _COUNTRY_LL = {
     "DK": (56.0, 10.0), "NO": (62.0, 10.0), "IE": (53.3, -8.0), "PT": (39.5, -8.0),
     "GR": (39.0, 22.0), "HU": (47.0, 19.5), "EE": (58.6, 25.0), "NG": (9.1, 8.7),
     "KE": (0.2, 37.9), "MN": (46.9, 103.8), "KH": (12.5, 105.0), "NZ": (-42.0, 173.0),
+    "AD": (42.5, 1.5), "VG": (18.4, -64.6), "CY": (35.1, 33.4), "LU": (49.8, 6.1), "IS": (65.0, -18.0),
+    "RS": (44.0, 21.0), "BY": (53.7, 28.0), "GE": (42.3, 43.4), "AM": (40.1, 45.0), "MT": (35.9, 14.4),
+    "SK": (48.7, 19.7), "SI": (46.1, 14.8), "HR": (45.1, 15.2), "CO": (4.0, -72.0), "PE": (-9.2, -75.0),
+    "MA": (31.8, -7.1), "AZ": (40.1, 47.6), "UZ": (41.4, 64.6), "NP": (28.4, 84.1), "LK": (7.9, 80.8),
 }
 
 
@@ -2491,6 +2513,13 @@ def period_report(conn, start, end, ipinfo=None, trusted=None, show_internal=Fal
     open_inc = conn.execute("SELECT COUNT(*) FROM incident WHERE ack=0").fetchone()[0]
     acts = dict(conn.execute("SELECT action, COUNT(*) FROM block_audit WHERE result='ok' AND ts>=? AND ts<?"
                              " GROUP BY action", (s, e)).fetchall())
+    # 기록 삭제·복구·영구삭제 — 몇 번 + 모두 몇 건(상세 'N건 …' 에서). 증거를 지운 일은 보고에 꼭 드러나야 한다
+    logs = {}
+    for act, det in conn.execute("SELECT action, detail FROM block_audit WHERE result='ok' AND ts>=? AND ts<?"
+                                 " AND action IN ('log_delete','log_restore','log_purge')", (s, e)).fetchall():
+        m = re.search(r"(\d+)건", det or "")
+        times, rows = logs.get(act, (0, 0))
+        logs[act] = (times + 1, rows + (int(m.group(1)) if m else 0))
     return {"start": s, "end": (end - timedelta(days=1)).isoformat(),   # 화면용 끝날(포함)
             "attempts": attempts or 0, "blocked": blocked or 0, "prev_attempts": prev or 0,
             "busiest": (by_day[0][0], by_day[0][1]) if by_day else None,
@@ -2500,6 +2529,7 @@ def period_report(conn, start, end, ipinfo=None, trusted=None, show_internal=Fal
             "incidents": [(_INCIDENT_KIND_KO.get(t, t), n) for t, n in incs], "open_incidents": open_inc,
             "actions": {"block": acts.get("block", 0), "unblock": acts.get("unblock", 0),
                         "trust": acts.get("trust", 0)},
+            "log_actions": logs,
             "partial_since": since[:10] if since and since[:10] > s else ""}
 
 
@@ -2526,7 +2556,8 @@ def fmt_period_msg(r, kind="weekly", link="", local_only=False):
     rate = f"({round(r['blocked'] * 100 / n)}%)" if n else ""
     lines = [f"[{_BRAND}] {name} 보안 보고 · {span}", lamp,
              f"공격 시도 {n:,}건 ({cmp}) · 그중 차단·거절 {r['blocked']:,}건{rate}",
-             f"공격한 IP {r['ip_count']}개 · 그중 처음 나타난 IP {r['new_ips']}개"]
+             # 기록 첫 기간이면 모든 IP 가 '처음'이라 그 숫자는 뜻이 없어서 뺀다
+             f"공격한 IP {r['ip_count']}개" + ("" if r["partial_since"] else f" · 그중 처음 나타난 IP {r['new_ips']}개")]
     if r["busiest"]:
         lines.append(f"가장 많았던 날: {_md(r['busiest'][0])} {r['busiest'][1]:,}건")
     if r["kinds"]:
@@ -2535,13 +2566,18 @@ def fmt_period_msg(r, kind="weekly", link="", local_only=False):
         lines.append("많이 온 IP: " + ", ".join(
             f"{ip}{'(' + w + ')' if w else ''} {c:,}건" for ip, c, w in r["top"]))
     if r["paths"]:
-        lines.append("많이 노린 주소: " + ", ".join(f"{_clip(pth, 40)} {c:,}" for pth, c in r["paths"]))
+        lines.append("많이 노린 주소: " + ", ".join(
+            f"{'/(첫 화면)' if pth == '/' else _clip(pth, 40)} {c:,}" for pth, c in r["paths"]))
     if r["countries"]:
         lines.append("나라(출처 아는 IP 기준): " + ", ".join(f"{c} {pct}%" for c, pct in r["countries"]))
     lines.append("사고 의심: " + (", ".join(f"{k} {c}건" for k, c in r["incidents"]) if r["incidents"] else "없음"))
     a = r["actions"]
     done = [f"{lab} {a[k]}건" for k, lab in (("block", "차단"), ("unblock", "차단 해제"), ("trust", "오탐 처리"))
             if a.get(k)]
+    for k, lab in (("log_delete", "기록 삭제"), ("log_restore", "기록 복구"), ("log_purge", "기록 영구 삭제")):
+        if k in r.get("log_actions", {}):
+            times, rows = r["log_actions"][k]
+            done.append(f"{lab} {times}회" + (f"({rows:,}건)" if rows else ""))
     lines.append("우리가 한 조치: " + (" · ".join(done) if done else "없음"))
     if r["partial_since"]:
         lines.append(f"※ 기록은 {_md(r['partial_since'])}부터 있어서 이 기간 일부만 셌어요.")

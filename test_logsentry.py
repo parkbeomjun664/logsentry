@@ -398,6 +398,15 @@ class TestDashboardAndDB(unittest.TestCase):
 class TestBlocking(unittest.TestCase):
     """[v3] IP 차단 — 안전장치 검증. 실제 방화벽(netsh)은 건드리지 않는 선에서."""
 
+    def test_netsh_output_utf8_or_cp949(self):
+        """[v3.22] 운영 서버는 netsh 가 UTF-8 로 내보내 조치 기록 상세가 '�숋�쐞�맜' 로 깨졌다 — 둘 다 바르게."""
+        dec = logsentry._decode_cmd_output
+        self.assertEqual(dec("확인됨.\r\n".encode("utf-8")), "확인됨.")
+        self.assertEqual(dec("확인됨.\r\n".encode("cp949")), "확인됨.")
+        self.assertEqual(dec(b"Ok.\r\n\n"), "Ok.")
+        self.assertEqual(dec(b""), "")
+        self.assertEqual(dec(None), "")
+
     def test_valid_ipv4_strict(self):
         """정상 IPv4만 통과 — 주입 문자열·범위초과·형식오류는 거부(명령어 주입 차단)."""
         self.assertTrue(_valid_ipv4("203.0.113.77"))
@@ -1722,6 +1731,8 @@ class TestPeriodReport(unittest.TestCase):
         c.execute("INSERT INTO incident(key,ts,ip,type,data,ack) VALUES('h','2026-12-12T01:00:00+09:00','5.6.7.8','honey','{}',0)")
         c.execute("INSERT INTO block_audit(ts,ip,action,result,detail) VALUES('2026-12-11T09:00:00','45.148.10.9','block','ok','')")
         c.execute("INSERT INTO block_audit(ts,ip,action,result,detail) VALUES('2026-12-11T09:01:00','8.8.4.4','block','refused','')")
+        c.execute("INSERT INTO block_audit(ts,ip,action,result,detail) VALUES('2026-12-13T16:03:45','','log_delete','ok','4885건 전체 삭제')")
+        c.execute("INSERT INTO block_audit(ts,ip,action,result,detail) VALUES('2026-12-16T11:11:29','','log_restore','ok','4885건 전체 복구')")
         c.commit()
         self.ipinfo = {"45.148.10.9": {"ok": True, "kind": "cloud", "country": "NL"},
                        "27.100.38.10": {"ok": True, "kind": "cloud", "country": "IN"}}
@@ -1766,7 +1777,8 @@ class TestPeriodReport(unittest.TestCase):
         self.assertIn("공격 시도 10건 (지난주 4건 → ▲150%) · 그중 차단·거절 9건(90%)", first[2])
         self.assertIn("가장 많았던 날: 12/09(수) 6건", m)
         self.assertIn("사고 의심: 미끼 접근 1건", m)
-        self.assertIn("우리가 한 조치: 차단 1건", m)
+        self.assertIn("우리가 한 조치: 차단 1건 · 기록 삭제 1회(4,885건)", m)   # 증거를 지운 일도 드러남(복구는 기간 밖)
+        self.assertIn("공격한 IP 3개 · 그중 처음 나타난 IP 2개", m)
         self.assertIn("사내·신뢰(오탐 처리) IP 는 뺀 숫자", m)
         mm = logsentry.period_report(self.conn, date_(2026, 11, 1), date_(2026, 12, 1))
         mt = logsentry.fmt_period_msg(mm, "monthly")
@@ -1777,7 +1789,24 @@ class TestPeriodReport(unittest.TestCase):
     def test_partial_period_note(self):
         r = logsentry.period_report(self.conn, date_(2026, 11, 30), date_(2026, 12, 7))
         self.assertEqual(r["partial_since"], "2026-12-02")
-        self.assertIn("기록은 12/02(수)부터", logsentry.fmt_period_msg(r))
+        m = logsentry.fmt_period_msg(r)
+        self.assertIn("기록은 12/02(수)부터", m)
+        self.assertNotIn("처음 나타난", m)                       # 첫 기간엔 전부 '처음'이라 뜻 없음 → 뺌
+
+    def test_root_path_label_and_country_name(self):
+        self.conn.execute("INSERT INTO intrusion(ts,ip,path,status,kind,severity,seen_at) VALUES"
+                          "('2026-12-08T01:00:00+09:00','45.148.10.238','/',404,'없는 주소','경고','x')")
+        info = {"45.148.10.238": {"ok": True, "kind": "cloud", "country": "AD"}}
+        r = logsentry.period_report(self.conn, date_(2026, 12, 7), date_(2026, 12, 14), info)
+        m = logsentry.fmt_period_msg(r)
+        self.assertIn("/(첫 화면) 4", m)                          # 27.100.38.10 의 / 3건 + 1
+        self.assertIn("안도라", m)                                # 'AD' 영어 코드 그대로 안 나옴
+
+    def test_cached_ipinfo_gets_korean_name(self):
+        """예전에 'AD' 를 이름으로 저장한 출처 기록도, 불러올 때 지금 표로 한글 이름을 다시 붙인다."""
+        self.conn.execute("INSERT INTO ip_info(ip,data,looked_at) VALUES(?,?,?)",
+                          ("45.148.10.238", json.dumps({"ok": True, "country": "AD", "country_ko": "AD"}), "x"))
+        self.assertEqual(logsentry.load_ipinfo(self.conn)["45.148.10.238"]["country_ko"], "안도라")
 
     def test_daily_report_excludes_internal_and_trusted(self):
         """매일 요약도 상황판과 같은 기준 — 밤 E2E(사내) 요청이 숫자를 부풀리지 않게."""
@@ -2079,7 +2108,7 @@ class TestGeoMap(unittest.TestCase):
             return parse_line(nginx(ip, "08:00:00", "GET", path, 404, "zgrab"))
         events = [ev("27.100.38.10"), ev("27.100.38.10"), ev("45.148.10.238"),
                   ev("139.162.3.141"), ev("192.168.10.1")]
-        info = {"27.100.38.10": {"country": "IN"}, "45.148.10.238": {"country": "AD"},
+        info = {"27.100.38.10": {"country": "IN"}, "45.148.10.238": {"country": "XK"},
                 "139.162.3.141": {"country": "US"}, "192.168.10.1": {"country": "KR"}}
         g = country_attacks(events, info)
         d = dict((x["cc"], x) for x in g)
@@ -2087,7 +2116,7 @@ class TestGeoMap(unittest.TestCase):
         self.assertEqual(g[0]["cc"], "IN")
         self.assertEqual(d["IN"]["country_ko"], "인도")
         self.assertIn("lat", d["IN"]); self.assertIn("lon", d["IN"])
-        self.assertNotIn("AD", d)                       # 좌표 없는 나라(안도라)는 제외
+        self.assertNotIn("XK", d)                       # 좌표 없는 나라(코소보 XK)는 제외
         self.assertNotIn("KR", d)                       # 사내(192.168)는 _is_internal 로 제외
 
 if __name__ == "__main__":
