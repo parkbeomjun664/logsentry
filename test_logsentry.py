@@ -11,7 +11,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import date as date_, datetime, timedelta, timezone
 from unittest import mock
 
 import logsentry
@@ -646,7 +646,8 @@ class TestRealTrafficLessons(unittest.TestCase):
         """로그인 경로를 지정하면: 로그인 401=인증거부, 다른 경로 401=권한 밖 경로(정찰)."""
         logsentry._AUTH_PATHS = ("/api/v1/auth/login",)
         login = parse_line(caddy("1.2.3.4", 1764036000, "POST", "/api/v1/auth/login", 401, "Mozilla/5.0"))
-        scan = parse_line(caddy("5.6.7.8", 1764036000, "GET", "/mcp", 401, "Mozilla/5.0"))
+        # (/mcp 는 v3.22 부터 'AI 통로 탐색'으로 따로 분류 → 여기선 평범한 보호 경로로 본다)
+        scan = parse_line(caddy("5.6.7.8", 1764036000, "GET", "/api/v1/users", 401, "Mozilla/5.0"))
         kinds = {r["ip"]: r["kind"] for r in build_timeline([login, scan], 60)}
         self.assertEqual(kinds["1.2.3.4"], "인증거부")
         self.assertEqual(kinds["5.6.7.8"], "권한 밖 경로")
@@ -1698,6 +1699,160 @@ class TestDbOverview(unittest.TestCase):
             c.close(); os.remove(p)
 
 
+class TestPeriodReport(unittest.TestCase):
+    """[v3.22] 주간·월간 보고 메일 — 기간 계산·집계(상황판과 같은 기준)·메시지·보낼 때 판단."""
+
+    def setUp(self):
+        fd, self.p = tempfile.mkstemp(suffix=".db"); os.close(fd)
+        self.conn = c = open_db(self.p)
+
+        def ins(ip, ts, path="/x", st=404, kind="없는 주소"):
+            c.execute("INSERT INTO intrusion(ts,ip,path,status,kind,severity,seen_at) VALUES(?,?,?,?,?,?,?)",
+                      (ts, ip, path, st, kind, "경고", "x"))
+        # 지난주(12/07 월 ~ 12/13 일)
+        for k in range(6): ins("45.148.10.9", f"2026-12-09T03:00:0{k}+09:00", "/api/mcp", 404, "AI 통로 탐색")
+        for k in range(3): ins("27.100.38.10", f"2026-12-13T23:59:5{k}+09:00", "/", 403, "의심 헤더")
+        ins("8.8.4.4", "2026-12-10T10:00:00+09:00", "/.env", 200, "탐침경로")          # 200 = 거절 아님
+        for k in range(9): ins("192.168.10.1", f"2026-12-10T22:00:0{k}+09:00")     # 사내(E2E) → 빠짐
+        ins("1.1.1.1", "2026-12-11T10:00:00+09:00")                                # 신뢰 → 빠짐
+        # 그 전주(비교용) — 45.148.10.9 는 그때도 왔으니 '처음 나타난 IP' 아님
+        for k in range(4): ins("45.148.10.9", f"2026-12-02T03:00:0{k}+09:00")
+        # 이번 주(기간 밖)
+        ins("5.5.5.5", "2026-12-14T00:00:00+09:00")
+        c.execute("INSERT INTO incident(key,ts,ip,type,data,ack) VALUES('h','2026-12-12T01:00:00+09:00','5.6.7.8','honey','{}',0)")
+        c.execute("INSERT INTO block_audit(ts,ip,action,result,detail) VALUES('2026-12-11T09:00:00','45.148.10.9','block','ok','')")
+        c.execute("INSERT INTO block_audit(ts,ip,action,result,detail) VALUES('2026-12-11T09:01:00','8.8.4.4','block','refused','')")
+        c.commit()
+        self.ipinfo = {"45.148.10.9": {"ok": True, "kind": "cloud", "country": "NL"},
+                       "27.100.38.10": {"ok": True, "kind": "cloud", "country": "IN"}}
+
+    def tearDown(self):
+        self.conn.close(); os.remove(self.p)
+
+    def test_period_boundaries(self):
+        L = logsentry
+        self.assertEqual(L.prev_week(datetime(2026, 12, 17, 9, 0))[:2], (date_(2026, 12, 7), date_(2026, 12, 14)))
+        self.assertEqual(L.prev_week(datetime(2026, 12, 14, 8, 30))[2], "2026-12-07")    # 월요일 당일
+        self.assertEqual(L.prev_month(datetime(2026, 12, 1, 9, 0)), (date_(2026, 11, 1), date_(2026, 12, 1), "2026-11"))
+        self.assertEqual(L.prev_month(datetime(2027, 1, 3, 9, 0))[2], "2026-12")          # 해 넘김
+
+    def test_due_once_per_period(self):
+        L = logsentry
+        now = datetime(2026, 12, 14, 8, 31)
+        self.assertFalse(L.period_due(datetime(2026, 12, 14, 8, 0), "08:30", "", "2026-12-07"))   # 시각 전
+        self.assertTrue(L.period_due(now, "08:30", "", "2026-12-07"))
+        self.assertFalse(L.period_due(now, "08:30", "2026-12-07", "2026-12-07"))                  # 이미 보냄
+        self.assertTrue(L.period_due(datetime(2026, 12, 16, 9, 0), "08:30", "2026-11-30", "2026-12-07"))  # 월요일에 꺼져 있었어도
+
+    def test_report_numbers_match_dashboard_rules(self):
+        r = logsentry.period_report(self.conn, date_(2026, 12, 7), date_(2026, 12, 14), self.ipinfo, trusted={"1.1.1.1"})
+        self.assertEqual((r["attempts"], r["blocked"]), (10, 9))      # 사내 9·신뢰 1·기간 밖 빠짐, 200 은 거절 아님
+        self.assertEqual(r["prev_attempts"], 4)
+        self.assertEqual(r["busiest"], ("2026-12-09", 6))
+        self.assertEqual(r["top"][0], ("45.148.10.9", 6, "네덜란드 · 호스팅"))
+        self.assertEqual((r["ip_count"], r["new_ips"]), (3, 2))         # 45.148.10.9 는 전주에도 옴
+        self.assertEqual(r["paths"][0], ("/api/mcp", 6))
+        self.assertEqual(r["countries"], [("네덜란드", 67), ("인도", 33)])
+        self.assertEqual(r["incidents"], [("미끼 접근", 1)])
+        self.assertEqual(r["actions"]["block"], 1)                        # 거부된 차단은 안 셈
+        self.assertEqual(r["partial_since"], "")
+
+    def test_message(self):
+        r = logsentry.period_report(self.conn, date_(2026, 12, 7), date_(2026, 12, 14), self.ipinfo, trusted={"1.1.1.1"})
+        m = logsentry.fmt_period_msg(r, "weekly", "http://127.0.0.1:8790/", True)
+        first = m.splitlines()
+        self.assertIn("주간 보안 보고 · 12/07(월)~12/13(일)", first[0])
+        self.assertIn("🔴 확인 필요한 사고 1건", first[1])
+        self.assertIn("공격 시도 10건 (지난주 4건 → ▲150%) · 그중 차단·거절 9건(90%)", first[2])
+        self.assertIn("가장 많았던 날: 12/09(수) 6건", m)
+        self.assertIn("사고 의심: 미끼 접근 1건", m)
+        self.assertIn("우리가 한 조치: 차단 1건", m)
+        self.assertIn("사내·신뢰(오탐 처리) IP 는 뺀 숫자", m)
+        mm = logsentry.period_report(self.conn, date_(2026, 11, 1), date_(2026, 12, 1))
+        mt = logsentry.fmt_period_msg(mm, "monthly")
+        self.assertIn("월간 보안 보고 · 2026년 11월", mt)
+        self.assertIn("공격 시도 0건 (지난달 기록 없음)", mt)
+        self.assertIn("우리가 한 조치: 없음", mt)
+
+    def test_partial_period_note(self):
+        r = logsentry.period_report(self.conn, date_(2026, 11, 30), date_(2026, 12, 7))
+        self.assertEqual(r["partial_since"], "2026-12-02")
+        self.assertIn("기록은 12/02(수)부터", logsentry.fmt_period_msg(r))
+
+    def test_daily_report_excludes_internal_and_trusted(self):
+        """매일 요약도 상황판과 같은 기준 — 밤 E2E(사내) 요청이 숫자를 부풀리지 않게."""
+        r = logsentry.daily_report(self.conn, "2026-12-10", trusted={"1.1.1.1"})
+        self.assertEqual((r["attempts"], r["blocked"]), (1, 0))
+        r2 = logsentry.daily_report(self.conn, "2026-12-10", show_internal=True)
+        self.assertEqual(r2["attempts"], 10)
+
+
+class TestHeartbeat(unittest.TestCase):
+    """[v3.22] 외부 생존 신호 — InfoGuard 가 죽거나 감시가 멈추면 신호가 끊겨 외부 서비스가 알린다."""
+
+    def mk(self, url="https://hc-ping.com/abc", sender=None, every=5):
+        self.sent = []
+        return logsentry.Heartbeat(url, every, stale_after=120, sender=sender or self.sent.append)
+
+    def test_url_must_be_https(self):
+        ok = logsentry.heartbeat_url_ok
+        self.assertTrue(ok("https://hc-ping.com/abc"))
+        self.assertTrue(ok("http://127.0.0.1:8799/ping"))          # 이 PC 안 시험용
+        for bad in ("http://hc-ping.com/abc", "", None, "ftp://x/y", "hc-ping.com/abc", "https://"):
+            self.assertFalse(ok(bad), bad)
+        hb = self.mk("http://hc-ping.com/abc")
+        self.assertFalse(hb.on)
+        self.assertIsNone(hb.tick(1000.0, 999.0))
+        self.assertEqual(self.sent, [])                            # 평문 주소면 아예 안 보냄
+
+    def test_sends_every_n_minutes_while_scanning(self):
+        hb = self.mk()
+        t = 10000.0
+        self.assertEqual(hb.tick(t, t - 5), "ok")                  # 첫 신호
+        self.assertIsNone(hb.tick(t + 60, t + 55))                 # 5분 안 됨 → 안 보냄
+        self.assertIsNone(hb.tick(t + 300, t + 295))               # 보냈지만 상태 그대로 → None
+        self.assertEqual(len(self.sent), 2)
+
+    def test_stops_when_scanner_stalled(self):
+        """알림 스레드만 살아 있고 로그 읽기가 멈췄으면 신호를 끊는다(가짜 '괜찮음' 방지)."""
+        hb = self.mk()
+        t = 10000.0
+        hb.tick(t, t - 5)
+        self.assertEqual(hb.tick(t + 300, t - 200), "stale")       # 마지막 성공 읽기가 500초 전
+        self.assertEqual(len(self.sent), 1)                        # 이번엔 안 보냄
+        self.assertIn("멈춰", hb.problem())
+        self.assertEqual(hb.tick(t + 600, t + 590), "ok")          # 다시 읽기 시작 → 재개
+        self.assertEqual(hb.problem(), "")
+        fresh = self.mk()
+        self.assertIsNone(fresh.tick(t, None))                     # 막 켜짐 — 첫 읽기 기다림(오경보 X)
+        self.assertIsNone(fresh.tick(t + 60, None))
+        self.assertEqual(fresh.tick(t + 121, None), "stale")       # 2분 넘게 한 번도 못 읽음 → 멈춤
+        self.assertEqual(self.sent, [])
+
+    def test_send_failure_is_reported_without_url(self):
+        def boom(url):
+            raise OSError("connect failed " + url)
+        hb = self.mk(sender=boom)
+        self.assertEqual(hb.tick(10000.0, 9999.0), "fail")
+        self.assertIn("생존 신호 전송 실패", hb.problem())
+        self.assertNotIn("abc", hb.problem())                      # 주소(비밀)는 문구에 안 섞임
+
+    def test_config_string_or_dict(self):
+        for cfgv, want in (("https://hc-ping.com/x", {"url": "https://hc-ping.com/x"}),
+                           ({"url": "https://hc-ping.com/y", "every_minutes": 3},
+                            {"url": "https://hc-ping.com/y", "every_minutes": 3})):
+            fd, path = tempfile.mkstemp(suffix=".json")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"heartbeat": cfgv}, f)
+            old = logsentry._HEARTBEAT
+            try:
+                load_config(path)
+                self.assertEqual(logsentry._HEARTBEAT, want)
+            finally:
+                logsentry._HEARTBEAT = old
+                os.remove(path)
+
+
 class TestPersistent(unittest.TestCase):
     """[v3.17] 느린 공격 탐지 — 여러 날에 걸쳐 조금씩 오는 IP."""
 
@@ -1790,6 +1945,130 @@ class TestPayloadAttack(unittest.TestCase):
         # 탐침 경로 + 페이로드가 같이 있으면 더 위험한 '공격 페이로드'로
         e = self.ev("/admin?id=1%27%20OR%201=1")
         self.assertEqual(L._event_kind(e), "공격 페이로드")
+
+
+class TestAiProbe(unittest.TestCase):
+    """[v3.22] AI 도구 통로(MCP)·AI 설정 파일 탐색 — 실서버에서 /api/mcp 40회·/sse 25회를 보고 추가."""
+
+    def setUp(self):
+        import logsentry as L
+        self.L = L
+        self._b = L._AI_PROBE_PATHS
+
+    def tearDown(self):
+        self.L._AI_PROBE_PATHS = self._b
+
+    def ev(self, path, st=404):
+        return parse_line(nginx("8.8.8.8", "08:00:00", "GET", path, st, "Mozilla/5.0"))
+
+    def test_mcp_paths_are_ai_probe_danger(self):
+        L = self.L
+        for path in ["/mcp", "/sse", "/api/mcp", "/API/MCP", "/mcp/", "/mcp/sse", "/v1/mcp",
+                     "/.mcp.json", "/.claude.json", "/.claude/settings.json", "/.cursor/mcp.json",
+                     "/sse?sessionId=1"]:
+            e = self.ev(path)
+            self.assertTrue(L._is_suspicious(e), path)
+            self.assertEqual(L._event_kind(e), "AI 통로 탐색", path)
+        self.assertEqual(L._severity("AI 통로 탐색"), "위험")
+
+    def test_no_false_positive_on_similar_names(self):
+        """이름이 짧아서 '정확히 그 주소 또는 그 아래'만 — 비슷한 정상 주소는 안 걸림."""
+        L = self.L
+        for path in ["/sse-stream", "/api/mcpx", "/mcpdemo", "/ko/sse_report", "/claude", "/api/orders"]:
+            self.assertFalse(L.is_ai_probe_path(path), path)
+
+    def test_counts_in_ip_score(self):
+        """한 IP 가 AI 통로를 여러 번 찾으면 탐침으로 점수에 들어가 경보."""
+        lines = [nginx("45.148.10.9", f"08:00:0{k}", "GET", p, 404, "Mozilla/5.0")
+                 for k, p in enumerate(["/mcp", "/sse", "/api/mcp", "/.mcp.json"])]
+        r = run(lines)["45.148.10.9"]
+        self.assertEqual(r["probes"], 4)
+        self.assertEqual(r["level"], "alert")
+
+    def test_config_can_turn_off(self):
+        """MCP 를 실제로 쓰는 회사 — 설정 "ai_probe_paths": [] 로 끈다."""
+        fd, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"ai_probe_paths": []}, f)
+        try:
+            load_config(path)
+            self.assertFalse(self.L.is_ai_probe_path("/mcp"))
+            self.assertNotEqual(self.L._event_kind(self.ev("/sse", 200)), "AI 통로 탐색")
+        finally:
+            os.remove(path)
+
+    def test_ai_config_file_served_is_incident(self):
+        """AI 설정 파일이 성공(200)으로 열리면 '노출 사고'."""
+        f = self.L.is_secret_path
+        for p in ("/.claude.json", "/.claude/settings.json", "/.mcp.json", "/.cursor/mcp.json",
+                  "/claude_desktop_config.json"):
+            self.assertTrue(f(p), p)
+        self.assertFalse(f("/claude"))
+
+    def test_recommend_has_ai_advice(self):
+        rec = recommend("45.148.10.9", "/api/mcp", 404, "Mozilla/5.0", "AI 통로 탐색")
+        self.assertEqual(rec["severity"], "위험")
+        self.assertIn("MCP", rec["headline"])
+
+
+class TestHoneyPath(unittest.TestCase):
+    """[v3.22] 미끼 주소(허니패스) — 정상 사용자는 갈 일 없는 주소. 한 번이면 즉시 알림(사고 목록)."""
+
+    PUB = "27.100.38.10"
+
+    def setUp(self):
+        import logsentry as L
+        self.L = L
+        self._b = L._HONEY_PATHS
+
+    def tearDown(self):
+        self.L._HONEY_PATHS = self._b
+
+    def cfg(self, honey):
+        fd, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"honey_paths": honey}, f)
+        try:
+            load_config(path)
+        finally:
+            os.remove(path)
+
+    def ev(self, path, st=404, ip=None, t="08:00:00"):
+        return parse_line(nginx(ip or self.PUB, t, "GET", path, st, "Mozilla/5.0"))
+
+    def test_off_by_default(self):
+        """기본은 비어 있음 — 공개 저장소에 미끼 주소를 적으면 공격자도 읽고 피해 간다."""
+        self.assertEqual(self.L._HONEY_PATHS, ())
+        self.assertFalse(self.L.is_honey_path("/anything"))
+
+    def test_hit_is_danger_kind(self):
+        self.cfg(["/old-erp-backup/"])
+        for p in ["/old-erp-backup", "/OLD-ERP-BACKUP/", "/old-erp-backup/db.zip", "/old-erp-backup?x=1"]:
+            e = self.ev(p)
+            self.assertTrue(self.L._is_suspicious(e), p)
+            self.assertEqual(self.L._event_kind(e), "미끼 접근", p)
+        self.assertFalse(self.L.is_honey_path("/old-erp-backup2"))   # 비슷한 이름은 안 걸림
+        self.assertEqual(self.L._severity("미끼 접근"), "위험")
+
+    def test_single_hit_is_incident_once_per_day(self):
+        """한 번만 와도 사고 알림. 같은 IP 가 수십 번 두드려도 하루 한 건(메일 폭탄 방지), 다른 IP 는 따로."""
+        self.cfg(["/old-erp-backup"])
+        evs = [self.ev("/old-erp-backup", 404, t=f"08:00:{k:02d}") for k in range(30)]
+        evs.append(self.ev("/old-erp-backup", 404, ip="45.148.10.9", t="08:01:00"))
+        incs = self.L.detect_incidents(evs)
+        self.assertEqual(sorted(i["ip"] for i in incs), ["27.100.38.10", "45.148.10.9"])
+        self.assertTrue(all(i["type"] == "honey" for i in incs))
+        again = self.L.detect_incidents(evs[:5])          # 다음 검사 때도 같은 key → DB 에 한 번만
+        self.assertEqual(again[0]["key"], next(i["key"] for i in incs if i["ip"] == self.PUB))
+        msg = self.L.fmt_incident_msg(incs[0])
+        self.assertIn("미끼 접근", msg)
+
+    def test_bad_config_root_is_ignored(self):
+        """'/' 하나만 적는 실수 → 사이트 전체가 미끼가 되면 안 되니 버린다."""
+        self.cfg(["/", "", "no-slash", "/real-decoy"])
+        self.assertEqual(self.L._HONEY_PATHS, ("/real-decoy",))
+        self.assertFalse(self.L.is_honey_path("/"))
+        self.assertFalse(self.L.is_honey_path("/ko/login"))
 
 
 class TestGeoMap(unittest.TestCase):

@@ -64,6 +64,17 @@ _PROBE_PATHS = ("/.env", "/.git", "/wp-login", "/wp-admin", "/phpmyadmin",
                 "/server-status", "/.ssh", "/vendor", "/shell",
                 # Nmap 서비스 탐지가 늘 보내는 고정 문자열(/nice ports,/Trinity.txt.bak)
                 "/nice%20ports", "/nice ports")
+# AI 도구 통로(MCP) 탐색 — AI 비서가 회사 시스템에 붙는 통로(MCP 서버)나 AI 설정 파일을 찾는 스캐너.
+#   2026년부터 인터넷 전체를 훑는 사례가 보고됨(SANS ISC diary 33150). MCP 를 안 쓰는 회사면 전부 정찰이다.
+#   /sse 처럼 이름이 짧아서 '앞부분 일치'로 보면 /sse-stream 같은 정상 주소까지 걸린다 →
+#   '정확히 그 주소' 또는 '그 주소 아래(/mcp/…)'만 본다. MCP 를 실제로 쓰는 회사면 설정 "ai_probe_paths": [] 로 끈다.
+_AI_PROBE_PATHS = ("/mcp", "/sse", "/api/mcp", "/v1/mcp", "/mcp/sse",
+                   "/.mcp.json", "/mcp.json", "/.claude", "/.claude.json", "/.cursor",
+                   "/.vscode/mcp.json", "/claude_desktop_config.json")
+# 미끼 주소(허니패스) — 정상 사용자는 절대 갈 일 없는 가짜 주소. 한 번만 와도 '100% 공격자'로 즉시 알림.
+#   ⚠ 기본값은 비워 둔다: 이 저장소는 공개라서 여기 적으면 공격자도 읽고 피해 간다.
+#   회사 설정 파일 "honey_paths" 에만 적고, robots.txt 의 Disallow 줄 등에 '미끼로 심어' 둔다.
+_HONEY_PATHS = ()
 # 정상 소음(제외)
 _SKIP = ("/favicon.ico", "/robots.txt", "/health")
 # 인증 실패로 볼 상태코드 — 401 비번틀림·403 권한없음·423 계정잠금(무차별의 결정적 증거).
@@ -111,7 +122,7 @@ def load_config(path):
     코드를 고치지 않고 회사마다 탐침 경로·도구 지문·신뢰 IP·문턱을 바꾸게 한다.
     파일이 없거나 읽기 실패하면 조용히 기본값을 쓴다(도구가 멈추지 않게).
     """
-    global _TOOL_UA, _PROBE_PATHS, _SKIP, _TRUSTED_IPS, _AUTH_STATUSES, _AUTH_PATHS, _SUSPICIOUS_HEADERS, _BRAND, _BRAND_LOGO, _IP_LOOKUP, _SECRET_PATHS, _NOTIFY, _HEALTH, _SHOW_INTERNAL, _BACKUP
+    global _TOOL_UA, _PROBE_PATHS, _AI_PROBE_PATHS, _HONEY_PATHS, _SKIP, _TRUSTED_IPS, _AUTH_STATUSES, _AUTH_PATHS, _SUSPICIOUS_HEADERS, _BRAND, _BRAND_LOGO, _IP_LOOKUP, _SECRET_PATHS, _NOTIFY, _HEALTH, _SHOW_INTERNAL, _BACKUP, _HEARTBEAT
     thresholds = dict(DEFAULT_THRESHOLDS)
     thresholds["webhook"] = ""   # 알림 웹훅 주소(선택) — 설정 파일로 덮어씀
     if not path or not os.path.exists(path):
@@ -126,6 +137,11 @@ def load_config(path):
         _TOOL_UA = tuple(cfg["tool_ua"])
     if "probe_paths" in cfg:
         _PROBE_PATHS = tuple(cfg["probe_paths"])
+    if "ai_probe_paths" in cfg:                       # [] 면 AI 통로 탐색 감지를 끈다(MCP 를 실제로 쓰는 회사)
+        _AI_PROBE_PATHS = tuple(str(x).lower() for x in cfg["ai_probe_paths"])
+    if "honey_paths" in cfg:                          # 미끼 주소 — '/' 하나만 적는 실수(사이트 전체가 미끼)는 버린다
+        _HONEY_PATHS = tuple(p for p in (str(x).strip().lower().rstrip("/") for x in cfg["honey_paths"])
+                             if p.startswith("/") and len(p) > 1)
     if "skip" in cfg:
         _SKIP = tuple(cfg["skip"])
     if "trusted_ips" in cfg:
@@ -157,6 +173,10 @@ def load_config(path):
         _HEALTH = dict(cfg["health"])
     if isinstance(cfg.get("backup"), dict):          # 흔적 DB 자가 백업
         _BACKUP = dict(cfg["backup"])
+    if isinstance(cfg.get("heartbeat"), str):        # 외부 생존 신호 — 주소만 적어도 됨
+        _HEARTBEAT = {"url": cfg["heartbeat"]}
+    elif isinstance(cfg.get("heartbeat"), dict):
+        _HEARTBEAT = dict(cfg["heartbeat"])
     if "webhook" in cfg:
         thresholds["webhook"] = cfg["webhook"]
     thresholds.update(cfg.get("thresholds", {}))
@@ -268,8 +288,23 @@ def is_tool(ua):
     return any(t in ua for t in _TOOL_UA)
 
 
+def is_ai_probe_path(path):
+    """AI 도구 통로(MCP)·AI 설정 파일을 찾는 요청인가 — 정확히 그 주소 또는 그 아래만(대소문자 무시)."""
+    p = str(path or "").split("?")[0].lower().rstrip("/") or "/"
+    return any(p == a or p.startswith(a + "/") for a in _AI_PROBE_PATHS)
+
+
+def is_honey_path(path):
+    """미끼 주소(설정 honey_paths)인가 — 정확히 그 주소 또는 그 아래만(대소문자 무시)."""
+    if not _HONEY_PATHS:
+        return False
+    p = str(path or "").split("?")[0].lower().rstrip("/") or "/"
+    return any(p == h or p.startswith(h + "/") for h in _HONEY_PATHS)
+
+
 def is_probe_path(path):
-    return any(path.startswith(p) for p in _PROBE_PATHS)
+    return (any(path.startswith(p) for p in _PROBE_PATHS) or is_ai_probe_path(path)
+            or is_honey_path(path))
 
 
 _TRUSTED_CACHE = {"key": None, "exact": frozenset(), "nets": ()}
@@ -702,11 +737,15 @@ def _event_kind(e):
     """수상한 요청 한 건에 붙일 유형 이름
     (우선순위: 의심 헤더 > 공격 페이로드 > 탐침 > 비표준 메서드 > 인증거부 > 없는주소 > 권한 밖 경로 > 도구).
     이상한 메서드로 온 401 은 로그인 시도가 아니라 스캐너라서 인증거부보다 앞에 둔다."""
+    if is_honey_path(e["path"]):           # 미끼는 '확실한 공격자'라는 뜻이라 가장 먼저
+        return "미끼 접근"
     flags = _odd_flags(e)
     if any(f.startswith("의심 헤더") for f in flags):
         return "의심 헤더"
     if any(f.startswith("공격 페이로드") for f in flags):
         return "공격 페이로드"
+    if is_ai_probe_path(e["path"]):
+        return "AI 통로 탐색"
     if is_probe_path(e["path"]):
         return "탐침경로"
     if flags:
@@ -724,7 +763,7 @@ def _event_kind(e):
 
 def _severity(kind):
     """유형 → 심각도(위험/경고). 탐침·인증거부는 명백히 악의적 → 위험."""
-    return "위험" if kind in ("탐침경로", "인증거부", "의심 헤더", "공격 페이로드") else "경고"
+    return "위험" if kind in ("미끼 접근", "탐침경로", "AI 통로 탐색", "인증거부", "의심 헤더", "공격 페이로드") else "경고"
 
 
 def recommend(ip, path, status, ua, kind):
@@ -734,10 +773,21 @@ def recommend(ip, path, status, ua, kind):
     MES(Windows) 서버 기준의 방화벽 차단 명령까지 만들어 준다. 인터넷·API 키 불필요.
     """
     actions = []
-    if kind == "탐침경로":
+    if kind == "미끼 접근":
+        headline = ("정상 사용자는 절대 갈 일 없는 미끼 주소에 접근 — 사람이든 도구든 '숨은 주소를 뒤지는 중'인 "
+                    "확실한 공격자.")
+        actions.append("이 IP 의 다른 요청(로그인 시도·다른 경로)을 바로 확인하세요.")
+        actions.append("통신사·가정 회선이 아니면 차단을 권합니다(미끼는 오탐이 거의 없음).")
+        actions.append("사내 IP 라면 그 PC 가 감염됐거나 내부자가 뒤지는 중일 수 있음 — 그 PC 부터 점검.")
+    elif kind == "탐침경로":
         headline = "민감·숨은 경로를 노린 스캐너(자동 정찰). 공개되면 안 될 주소를 찔러봄."
         actions.append(f"이 경로({path})가 실제 서버에 존재·노출되는지 확인하고, 그렇다면 즉시 비공개로.")
         actions.append("같은 IP가 여러 경로를 훑으면 스캐너로 보고 그 IP를 차단 대상에 올린다.")
+    elif kind == "AI 통로 탐색":
+        headline = ("AI 도구 통로(MCP 서버)나 AI 설정 파일을 찾는 스캐너. 열려 있으면 회사 시스템을 "
+                    "AI 비서 권한으로 조작하거나 AI 서비스 키를 훔쳐 갈 수 있음.")
+        actions.append(f"이 주소({path})가 실제로 응답하는지 확인 — 2xx 면 즉시 막고, 그 서버의 MCP·AI 키를 바꾼다.")
+        actions.append("회사가 MCP 를 쓰지 않으면 이런 요청은 전부 정찰 → 같은 IP 가 반복하면 차단 대상에 올린다.")
     elif kind == "인증거부":
         headline = "로그인·권한 돌파 시도(무차별 대입 가능성). 반복되면 계정이 뚫릴 위험."
         actions.append("대상 계정에 로그인 실패 잠금(예: 5회 실패 시 잠금)이 걸려 있는지 확인·강화.")
@@ -1746,7 +1796,10 @@ _SECRET_PATHS = ("/.env", "/.git/", "/.aws/", "/.ssh/", "/.svn/", "/.htpasswd", 
                  "/phpinfo.php", "/server-status", "/actuator/env", "/actuator/heapdump",
                  "/actuator/configprops", "/actuator/mappings", "/actuator/prometheus",
                  "/actuator/threaddump", "/actuator/loggers", "/backup.", "/dump.sql", "/db.sql",
-                 "/.vscode/sftp.json", "/.ds_store")
+                 "/.vscode/sftp.json", "/.ds_store",
+                 # AI 도구 설정 파일 — 안에 AI 서비스 키·MCP 접속 정보가 들어 있다(성공 응답이면 사고)
+                 "/.claude.json", "/.claude/", "/.mcp.json", "/.cursor/mcp.json", "/.vscode/mcp.json",
+                 "/claude_desktop_config.json")
 
 _INCIDENT_ADVICE = {
     "exposure": ("브라우저로 그 주소를 직접 열어 실제 내용(비밀번호·설정·소스)이 보이는지 확인하세요. "
@@ -1756,12 +1809,18 @@ _INCIDENT_ADVICE = {
                   "프로세스가 생겼는지 즉시 점검하고, 이 IP 를 차단하세요."),
     "login": ("그 시각에 로그인한 직원이 있는지 먼저 확인하세요(해외 출장·VPN 일 수 있음). 아니라면 해당 계정 "
               "비밀번호를 바로 바꾸고, 로그인 상태를 강제로 끊고, 이 IP 를 차단한 뒤 그 계정으로 한 작업 기록을 보세요."),
+    "honey": ("뚫린 것은 아니지만, 숨은 주소를 뒤지는 확실한 공격자가 지금 와 있다는 뜻입니다. 상황판에서 이 IP 의 "
+              "다른 요청(로그인 시도 등)을 확인하고, 통신사·가정 회선이 아니면 차단하세요. "
+              "사내 IP 라면 그 PC 의 감염 여부부터 점검하세요."),
 }
 _INCIDENT_TITLE = {
     "exposure": "숨겨야 할 파일·관리 주소가 성공 응답(2xx)을 받음",
     "attack_ok": "취약점 공격 요청이 앱에서 성공 응답(2xx)을 받음",
     "login": "의심스러운 곳에서 로그인 성공",
+    "honey": "미끼 주소에 접근함 — 정상 사용자는 갈 일 없는 주소",
 }
+_INCIDENT_KIND_KO = {"exposure": "노출 의심", "attack_ok": "공격 성공 의심", "login": "수상한 로그인",
+                     "honey": "미끼 접근"}
 
 
 def is_secret_path(path):
@@ -1788,7 +1847,7 @@ def detect_incidents(events, ipinfo=None, fail_threshold=5):
     """요청 목록 → 사고 의심 목록. 같은 요청은 늘 같은 key 라서 DB 에 한 번만 쌓인다."""
     ipinfo = ipinfo or {}
     fails, bad = defaultdict(int), set()
-    out = []
+    out, seen_honey = [], set()
     evs = sorted((e for e in events if e.get("ts")), key=lambda e: e["ts"].timestamp())
     for e in evs:
         ip, path, st = e["ip"], e["path"], e["status"]
@@ -1805,6 +1864,16 @@ def detect_incidents(events, ipinfo=None, fail_threshold=5):
             typ, reasons = "exposure", [f"{e.get('method') or 'GET'} {path} → {st}"]
         elif ok and any(f.startswith("의심 헤더") for f in odd):
             typ, reasons = "attack_ok", [f"{', '.join(odd)} → {st}"]
+        elif is_honey_path(path):
+            # 미끼 — 응답 코드와 상관없이(없는 주소여도) 한 번이면 알림. 로그인 성공과 달리 사내 IP 도 알린다
+            # (감염된 PC 일 수 있음). 단, 상황판은 신뢰 IP·(show_internal 꺼짐이면) 사내 IP 를 이 함수 전에 뺀다.
+            # 같은 IP·같은 미끼는 하루 한 번만(스캐너가 수십 번 두드려도 메일 폭탄 X)
+            day_key = f"honey|{e['ts'].date().isoformat()}|{ip}|{path.lower()}"
+            if day_key in seen_honey:
+                continue
+            seen_honey.add(day_key)
+            typ, reasons = "honey", [f"{e.get('method') or 'GET'} {path} → {st}"
+                                     + (" (사내 IP)" if _is_internal(ip) else "")]
         elif _login_success(e) and not _is_internal(ip):
             info = ipinfo.get(ip) or {}
             if fails[ip] >= fail_threshold:
@@ -1821,7 +1890,7 @@ def detect_incidents(events, ipinfo=None, fail_threshold=5):
                 typ = "login"
         if typ:
             ts_iso = e["ts"].isoformat()
-            key = f"{typ}|{ts_iso}|{ip}|{path}|{st}"
+            key = day_key if typ == "honey" else f"{typ}|{ts_iso}|{ip}|{path}|{st}"
             out.append({"key": key, "id": hashlib.sha1(key.encode("utf-8")).hexdigest()[:12],
                         "type": typ, "ts": ts_iso, "ip": ip,
                         "path": _clip(path, 200), "method": e.get("method") or "GET", "status": st,
@@ -2134,6 +2203,7 @@ def db_overview(conn, trusted=None, ipinfo=None, levels=None, show_internal=Fals
 _NOTIFY = {}          # 설정 "notify": {"telegram": {...}, "email": {...}, "webhook": "...", "daily_at": "08:30"}
 _HEALTH = {}          # 설정 "health": {"urls": [...], "interval": 300, "fail_after": 2, "log_stall_minutes": 90}
 _BACKUP = {}          # 설정 "backup": {"dir": ..., "keep": 14, "every_hours": 24, "enabled": true}
+_HEARTBEAT = {}       # 설정 "heartbeat": {"url": "https://hc-ping.com/…", "every_minutes": 5} — 외부 생존 신호
 _HEALTH_UA = "InfoGuard-health/1.0"     # 도구 지문(curl·python-urllib 등)에 안 걸리는 이름 — 감시 요청이 공격으로 안 잡히게
 _TG_TOKEN_RE = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{20,}$")
 
@@ -2284,7 +2354,7 @@ def _link_line(link, local_only):
 
 def fmt_incident_msg(inc, ipinfo=None, link="", local_only=False):
     """사고 의심 즉시 알림 — 폰 화면 한 장에 '무엇·어디서·왜·할 일'."""
-    kind = {"exposure": "노출 의심", "attack_ok": "공격 성공 의심", "login": "수상한 로그인"}.get(inc["type"], inc["type"])
+    kind = _INCIDENT_KIND_KO.get(inc["type"], inc["type"])
     where = _where_text(inc["ip"], ipinfo)
     lines = [f"[{_BRAND}] 🔴 확인 필요 — {kind}",
              inc["title"],
@@ -2299,18 +2369,32 @@ def fmt_incident_msg(inc, ipinfo=None, link="", local_only=False):
     return "\n".join(lines)
 
 
-def daily_report(conn, day, ipinfo=None, health=None):
-    """하루치 요약 자료(DB 기준)."""
-    s = today_summary(conn=conn, today=day)
+def _db_scope(conn, trusted=None, show_internal=False):
+    """메일 보고서용 DB 집계 범위 → (WHERE 조각, 값들). 상황판(db_overview)과 같은 기준:
+    삭제함·신뢰(오탐 처리)·사내/사설 IP 는 뺀다. (밤 E2E 테스트처럼 사내에서 도는 요청이 숫자를 부풀리지 않게)"""
+    trusted = set(trusted or ())
+    ips = [r[0] for r in conn.execute("SELECT DISTINCT ip FROM intrusion WHERE COALESCE(deleted,0)=0")]
+    skip = [ip for ip in ips if not ip or ip in trusted or (not show_internal and _is_internal(ip))]
+    where = "COALESCE(deleted,0)=0"
+    if skip:
+        where += " AND ip NOT IN (" + ",".join("?" * len(skip)) + ")"
+    return where, tuple(skip)
+
+
+def daily_report(conn, day, ipinfo=None, health=None, trusted=None, show_internal=False):
+    """하루치 요약 자료(DB 기준 · 상황판과 같은 범위)."""
+    w, sp = _db_scope(conn, trusted, show_internal)
+    row = conn.execute(f"SELECT COUNT(*), SUM(CASE WHEN status BETWEEN 400 AND 498 THEN 1 ELSE 0 END)"
+                       f" FROM intrusion WHERE {w} AND ts LIKE ?", sp + (day + "%",)).fetchone()
     top = conn.execute(
-        "SELECT ip, COUNT(*) c FROM intrusion WHERE COALESCE(deleted,0)=0 AND ts LIKE ?"
-        " GROUP BY ip ORDER BY c DESC LIMIT 3", (day + "%",)).fetchall()
+        f"SELECT ip, COUNT(*) c FROM intrusion WHERE {w} AND ts LIKE ?"
+        " GROUP BY ip ORDER BY c DESC LIMIT 3", sp + (day + "%",)).fetchall()
     kinds = conn.execute(
-        "SELECT kind, COUNT(*) c FROM intrusion WHERE COALESCE(deleted,0)=0 AND ts LIKE ?"
-        " GROUP BY kind ORDER BY c DESC", (day + "%",)).fetchall()
+        f"SELECT kind, COUNT(*) c FROM intrusion WHERE {w} AND ts LIKE ?"
+        " GROUP BY kind ORDER BY c DESC", sp + (day + "%",)).fetchall()
     new_inc = conn.execute("SELECT COUNT(*) FROM incident WHERE ts LIKE ?", (day + "%",)).fetchone()[0]
     open_inc = conn.execute("SELECT COUNT(*) FROM incident WHERE ack=0").fetchone()[0]
-    return {"date": day, "attempts": s["attempts"], "blocked": s["blocked"],
+    return {"date": day, "attempts": row[0] or 0, "blocked": row[1] or 0,
             "top": [(ip, c, _where_text(ip, ipinfo)) for ip, c in top],
             "kinds": [(k or "기타", c) for k, c in kinds], "new_incidents": new_inc,
             "open_incidents": open_inc, "health": health or {}}
@@ -2336,6 +2420,135 @@ def fmt_daily_msg(r, link="", local_only=False):
     if link:
         lines.append(_link_line(link, local_only))
     lines.append(f"— {_BRAND} 정상 작동 중 (이 요약이 오지 않으면 감시가 멈춘 것이니 서버를 확인하세요)")
+    return "\n".join(lines)
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# 주간·월간 보고 — 대표님께 "이번 주(달) 공격 몇 건, 어디서, 무엇을, 우리는 뭘 했나"를 한 장으로.
+#   · 주간: 월요일 아침(매일 요약 시각)에 지난주 월~일 · 월간: 1일 아침에 지난달
+#   · 서버가 그 시각에 꺼져 있었으면 켜진 뒤 첫 기회에 보낸다(보낸 기간은 meta 에 기록 — 두 번 안 보냄)
+#   · 숫자 기준은 상황판과 같다(사내·신뢰 IP 제외)
+# ──────────────────────────────────────────────────────────────────────────
+_WEEKDAY_KO = "월화수목금토일"
+
+
+def prev_week(now):
+    """지난주 월요일~일요일 → (시작일, 다음 시작일[미포함], 기록용 키)."""
+    mon = now.date() - timedelta(days=now.weekday())
+    start = mon - timedelta(days=7)
+    return start, mon, start.isoformat()
+
+
+def prev_month(now):
+    """지난달 1일~말일 → (시작일, 이번 달 1일[미포함], 기록용 키 'YYYY-MM')."""
+    first = now.date().replace(day=1)
+    start = (first - timedelta(days=1)).replace(day=1)
+    return start, first, start.strftime("%Y-%m")
+
+
+def period_due(now, daily_at, last_key, key):
+    """보고서를 보낼 때인가 — 매일 요약 시각이 지났고, 그 기간 보고를 아직 안 보냈으면."""
+    try:
+        hh, mm = (int(x) for x in str(daily_at).split(":"))
+    except ValueError:
+        return False
+    return (now.hour, now.minute) >= (hh, mm) and last_key != key
+
+
+def period_report(conn, start, end, ipinfo=None, trusted=None, show_internal=False, top=5):
+    """[start, end) 기간 보고 자료(DB 기준). start·end 는 date. 앞 기간(같은 길이)과 비교도 담는다."""
+    ipinfo = ipinfo or {}
+    w, sp = _db_scope(conn, trusted, show_internal)
+    s, e = start.isoformat(), end.isoformat()            # ts 는 ISO 문자열 → 문자열 비교로 기간 자르기
+    rng = f"{w} AND ts>=? AND ts<?"
+    args = sp + (s, e)
+
+    def q(sql, extra=args):
+        return conn.execute(sql.replace("{R}", rng), extra).fetchall()
+
+    attempts, blocked = q("SELECT COUNT(*), SUM(CASE WHEN status BETWEEN 400 AND 498 THEN 1 ELSE 0 END)"
+                          " FROM intrusion WHERE {R}")[0]
+    p_start = start - (end - start)
+    prev = q("SELECT COUNT(*) FROM intrusion WHERE {R}", sp + (p_start.isoformat(), s))[0][0]
+    by_day = q("SELECT substr(ts,1,10) d, COUNT(*) c FROM intrusion WHERE {R} GROUP BY d ORDER BY c DESC, d LIMIT 1")   # 같으면 앞 날짜
+    kinds = q("SELECT kind, COUNT(*) c FROM intrusion WHERE {R} GROUP BY kind ORDER BY c DESC")
+    per_ip = q("SELECT ip, COUNT(*) c FROM intrusion WHERE {R} GROUP BY ip ORDER BY c DESC")
+    paths = q("SELECT path, COUNT(*) c FROM intrusion WHERE {R} GROUP BY path ORDER BY c DESC LIMIT 3")
+    # 처음 나타난 IP — 이 기간 전에는 한 번도 기록이 없던 IP
+    new_ips = conn.execute(f"SELECT COUNT(*) FROM (SELECT ip FROM intrusion WHERE {w} AND ts<>''"
+                           f" GROUP BY ip HAVING MIN(ts)>=? AND MIN(ts)<?)", sp + (s, e)).fetchone()[0]
+    since = conn.execute(f"SELECT MIN(ts) FROM intrusion WHERE {w} AND ts<>''", sp).fetchone()[0] or ""
+    # 나라 — 출처(나라)를 아는 IP 만, 건수 비율
+    cc = Counter()
+    for ip, c in per_ip:
+        k = str((ipinfo.get(ip) or {}).get("country") or "").upper()
+        if k:
+            cc[k] += c
+    known = sum(cc.values())
+    countries = [(_COUNTRY_KO.get(k, k), round(n * 100 / known)) for k, n in cc.most_common(3)] if known else []
+    incs = conn.execute("SELECT type, COUNT(*) FROM incident WHERE ts>=? AND ts<? GROUP BY type ORDER BY 2 DESC",
+                        (s, e)).fetchall()
+    open_inc = conn.execute("SELECT COUNT(*) FROM incident WHERE ack=0").fetchone()[0]
+    acts = dict(conn.execute("SELECT action, COUNT(*) FROM block_audit WHERE result='ok' AND ts>=? AND ts<?"
+                             " GROUP BY action", (s, e)).fetchall())
+    return {"start": s, "end": (end - timedelta(days=1)).isoformat(),   # 화면용 끝날(포함)
+            "attempts": attempts or 0, "blocked": blocked or 0, "prev_attempts": prev or 0,
+            "busiest": (by_day[0][0], by_day[0][1]) if by_day else None,
+            "kinds": [(k or "기타", c) for k, c in kinds],
+            "top": [(ip, c, _where_text(ip, ipinfo)) for ip, c in per_ip[:top]],
+            "ip_count": len(per_ip), "new_ips": new_ips, "paths": paths, "countries": countries,
+            "incidents": [(_INCIDENT_KIND_KO.get(t, t), n) for t, n in incs], "open_incidents": open_inc,
+            "actions": {"block": acts.get("block", 0), "unblock": acts.get("unblock", 0),
+                        "trust": acts.get("trust", 0)},
+            "partial_since": since[:10] if since and since[:10] > s else ""}
+
+
+def _md(iso, with_day=True):
+    """'2026-12-07' → '12/07(월)'."""
+    d = datetime.strptime(iso[:10], "%Y-%m-%d")
+    return d.strftime("%m/%d") + (f"({_WEEKDAY_KO[d.weekday()]})" if with_day else "")
+
+
+def fmt_period_msg(r, kind="weekly", link="", local_only=False):
+    """주간·월간 보고 — 첫 줄(제목)·신호등·핵심 숫자 → 자세한 것 순서. 대표님이 위 세 줄만 읽어도 되게."""
+    weekly = kind == "weekly"
+    name, prev_name = ("주간", "지난주") if weekly else ("월간", "지난달")
+    span = (f"{_md(r['start'])}~{_md(r['end'])}" if weekly
+            else f"{int(r['start'][:4])}년 {int(r['start'][5:7])}월")
+    lamp = (f"🔴 확인 필요한 사고 {r['open_incidents']}건 — 상황판에서 확인해 주세요" if r["open_incidents"]
+            else "🟢 지금 확인이 필요한 사고 없음")
+    n, p = r["attempts"], r["prev_attempts"]
+    if p:
+        ch = round((n - p) * 100 / p)
+        cmp = f"{prev_name} {p:,}건 → " + (f"▲{ch}%" if ch > 0 else f"▼{-ch}%" if ch < 0 else "변화 없음")
+    else:
+        cmp = f"{prev_name} 기록 없음"
+    rate = f"({round(r['blocked'] * 100 / n)}%)" if n else ""
+    lines = [f"[{_BRAND}] {name} 보안 보고 · {span}", lamp,
+             f"공격 시도 {n:,}건 ({cmp}) · 그중 차단·거절 {r['blocked']:,}건{rate}",
+             f"공격한 IP {r['ip_count']}개 · 그중 처음 나타난 IP {r['new_ips']}개"]
+    if r["busiest"]:
+        lines.append(f"가장 많았던 날: {_md(r['busiest'][0])} {r['busiest'][1]:,}건")
+    if r["kinds"]:
+        lines.append("종류: " + ", ".join(f"{k} {c:,}" for k, c in r["kinds"][:5]))
+    if r["top"]:
+        lines.append("많이 온 IP: " + ", ".join(
+            f"{ip}{'(' + w + ')' if w else ''} {c:,}건" for ip, c, w in r["top"]))
+    if r["paths"]:
+        lines.append("많이 노린 주소: " + ", ".join(f"{_clip(pth, 40)} {c:,}" for pth, c in r["paths"]))
+    if r["countries"]:
+        lines.append("나라(출처 아는 IP 기준): " + ", ".join(f"{c} {pct}%" for c, pct in r["countries"]))
+    lines.append("사고 의심: " + (", ".join(f"{k} {c}건" for k, c in r["incidents"]) if r["incidents"] else "없음"))
+    a = r["actions"]
+    done = [f"{lab} {a[k]}건" for k, lab in (("block", "차단"), ("unblock", "차단 해제"), ("trust", "오탐 처리"))
+            if a.get(k)]
+    lines.append("우리가 한 조치: " + (" · ".join(done) if done else "없음"))
+    if r["partial_since"]:
+        lines.append(f"※ 기록은 {_md(r['partial_since'])}부터 있어서 이 기간 일부만 셌어요.")
+    lines.append("※ 사내·신뢰(오탐 처리) IP 는 뺀 숫자예요(상황판과 같은 기준).")
+    if link:
+        lines.append(_link_line(link, local_only))
+    lines.append(f"— {_BRAND}")
     return "\n".join(lines)
 
 
@@ -2385,6 +2598,74 @@ class HealthMonitor:
 
     def problems(self):
         return [f"사이트 응답 없음: {u} ({self.detail[u]})" for u in self.urls if self.down[u]]
+
+
+def heartbeat_url_ok(url):
+    """생존 신호 주소 검사 — 인터넷으로 나가므로 https 만(이 PC 안 시험 주소 127.0.0.1·localhost 는 예외)."""
+    try:
+        u = urllib.parse.urlsplit(str(url or "").strip())
+    except ValueError:
+        return False
+    if u.scheme == "https" and u.hostname:
+        return True
+    return u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost")
+
+
+def _ping_url(url, timeout=10):
+    req = urllib.request.Request(url, headers={"User-Agent": _HEALTH_UA})
+    with urllib.request.urlopen(req, timeout=timeout) as r:   # noqa: S310 — 운영자가 설정한 https 주소
+        r.read(256)
+
+
+class Heartbeat:
+    """[감시 장치 자체 감시] 외부 '생존 신호' 서비스(healthchecks.io 등)에 몇 분마다 신호를 보낸다.
+
+    왜: InfoGuard 가 통째로 죽거나 서버가 꺼지면 스스로 알릴 수 없다. 외부 서비스는 신호가 끊기면
+    그쪽에서 메일을 보낸다(죽은 사람 스위치). 매일 요약('안 오면 멈춘 것')은 사람이 눈치채야 하지만, 이건 자동.
+    ⚠ '로그 읽기(재검사)'가 최근에 성공했을 때만 보낸다 — 알림 스레드만 살아 있고 감시는 멈췄는데
+       신호가 계속 가면 '괜찮다'고 속이게 되니까.
+    보내는 것: 정해진 주소를 한 번 여는 것뿐(공격 기록·IP 등 자료는 안 나감). 주소는 비밀처럼 다룬다(화면·로그에 안 찍음).
+    """
+
+    def __init__(self, url, every_minutes=5, stale_after=120, sender=None):
+        self.url = str(url or "").strip()
+        self.on = heartbeat_url_ok(self.url)
+        self.every = max(1.0, float(every_minutes or 5)) * 60
+        self.stale_after = stale_after
+        self.sender = sender or _ping_url
+        self.last_try, self.state, self.at, self.born = 0.0, "", "", None
+
+    def host(self):
+        return (urllib.parse.urlsplit(self.url).hostname or "") if self.on else ""
+
+    def tick(self, now_ts, last_scan_ts):
+        """때가 되면 한 번 판단 → 상태가 바뀐 경우에만 그 상태('ok'|'stale'|'fail')를, 아니면 None."""
+        if not self.on or now_ts - self.last_try < self.every:
+            return None
+        if self.born is None:
+            self.born = now_ts
+        if not last_scan_ts and now_ts - self.born < self.stale_after:
+            return None                         # 막 켜져서 첫 로그 읽기 전 — 기다린다(켤 때마다 '멈춤' 오경보 방지)
+        self.last_try = now_ts
+        if not last_scan_ts or now_ts - last_scan_ts > self.stale_after:
+            new = "stale"                       # 감시가 멈춤 → 일부러 안 보냄(외부 서비스가 알리게)
+        else:
+            try:
+                self.sender(self.url)
+                new = "ok"
+            except Exception:  # noqa: BLE001 — 실패 이유에 주소가 섞일 수 있어 내용은 안 남긴다
+                new = "fail"
+        self.at = datetime.now().strftime("%H:%M")
+        changed, self.state = new != self.state, new
+        return new if changed else None
+
+    def problem(self):
+        """화면 신호등·매일 요약의 '감시 이상' 줄에 넣을 말(정상이면 빈 문자열)."""
+        if self.state == "fail":
+            return "생존 신호 전송 실패(외부 감시 서비스에 연결 안 됨 — 인터넷·주소 확인)"
+        if self.state == "stale":
+            return "로그 읽기가 멈춰 생존 신호를 보내지 않는 중"
+        return ""
 
 
 def log_stall_problem(logfile, minutes, now_ts=None):
@@ -3523,7 +3804,7 @@ function askConfirm(opts){
 var __toastTimer = null;
 // ── 맨 위 신호등 + '뚫렸나?' 사고 목록 — 비전문가가 10초 안에 '괜찮은지' 알게 ──
 var INCIDENTS = [], INCHIST = [], TODAY = null;
-var INC_TYPE_KO = {exposure:'노출 의심', attack_ok:'공격 성공 의심', login:'수상한 로그인'};
+var INC_TYPE_KO = {exposure:'노출 의심', attack_ok:'공격 성공 의심', login:'수상한 로그인', honey:'미끼 접근'};
 function renderLamp(d){
   INCIDENTS = d.incidents || [];
   TODAY = d.today || null;
@@ -3901,6 +4182,8 @@ function renderHistory(){
 var KIND_DESC = {
   '공격 페이로드': '요청 안에 공격 문자열(SQL 인젝션·XSS·경로 순회·명령 주입)을 담아 직접 노린 거예요. 성공하면 데이터 유출·서버 장악으로 이어질 수 있는 위험한 공격이에요.',
   '탐침경로': '.env·관리자 페이지처럼 숨은 주소를 콕 집어 찔러본 거예요. 뭔가 열려 있나 떠보는 전형적인 스캔이에요.',
+  '미끼 접근': '정상 사용자는 절대 갈 일 없는, 일부러 심어 둔 가짜 주소에 들어온 거예요. 숨은 주소를 뒤지는 확실한 공격자라는 뜻이에요.',
+  'AI 통로 탐색': 'AI 비서가 회사 시스템에 붙는 통로(MCP)나 AI 설정 파일을 찾아본 거예요. 열려 있으면 AI 권한으로 시스템을 조작하거나 AI 키를 훔쳐 갈 수 있어요. 요즘 인터넷 전체를 훑는 새 유형이에요.',
   '인증거부': '로그인이나 권한이 필요한 곳에 들어가려다 거부당한 거예요. 같은 IP가 반복하면 비밀번호 추측(무차별 대입)일 수 있어요.',
   '의심 헤더': '프레임워크 취약점을 노리는 특수한 요청(헤더)이에요. 서버에서 코드를 몰래 실행시키려는 위험한 유형이에요.',
   '비표준 메서드': '정상 브라우저는 안 쓰는 이상한 방식(HTTP 메서드)으로 서버 종류를 떠본 거예요.',
@@ -4222,6 +4505,7 @@ def run_dashboard(a):
             if payload is not None:
                 with lock:
                     state["payload"] = payload
+                    state["last_scan"] = time.time()        # 생존 신호 판단용 — 로그 읽기가 '성공'한 마지막 시각
             time.sleep(a.scan_interval)
 
     def enricher():
@@ -4275,6 +4559,10 @@ def run_dashboard(a):
         interval = max(60, int(_HEALTH.get("interval", 300)))
         stall_min = _HEALTH.get("log_stall_minutes", 0)
         last_check, last_stall, last_daily_try = 0.0, "", 0.0
+        last_period_try = {}                     # 주간·월간 보고 마지막 시도 시각(실패 시 30분 뒤 재시도)
+        # 외부 생존 신호 — 재검사가 '검사 간격 3배(최소 2분)' 넘게 성공 못 하면 멈춘 것으로 보고 신호를 끊는다
+        hb = Heartbeat(_HEARTBEAT.get("url"), _HEARTBEAT.get("every_minutes", 5),
+                       stale_after=max(120, 3 * a.scan_interval))
         # 메일 바로가기 주소 — 폰 등 바깥에서 열 주소가 정해지면 notify.dashboard_url 로. 없으면 서버 PC 안 주소.
         dash_base = _NOTIFY.get("dashboard_url") or f"http://127.0.0.1:{a.dashboard}/"
         dash_local = not _NOTIFY.get("dashboard_url")
@@ -4317,21 +4605,47 @@ def run_dashboard(a):
                     if channels and (stall or last_stall):
                         send_notification(f"[{_BRAND}] " + (f"🟠 {stall}" if stall else "🟢 로그 기록이 다시 들어옵니다"))
                     last_stall = stall
-                health = {"problems": mon.problems() + ([stall] if stall else []),
-                          "watching": bool(mon.urls or stall_min), "at": datetime.now().strftime("%H:%M:%S")}
+                with lock:
+                    last_scan = state.get("last_scan")
+                hb_change = hb.tick(now_ts, last_scan)
+                if hb_change:
+                    print({"ok": f"💓 생존 신호 정상 전송({hb.host()})",
+                           "stale": "⚠ 로그 읽기가 멈춰 생존 신호를 끊었습니다(외부 감시 서비스가 알릴 것)",
+                           "fail": "⚠ 생존 신호 전송 실패 — 인터넷·주소 확인(다음 차례에 다시)"}[hb_change])
+                health = {"problems": mon.problems() + ([stall] if stall else [])
+                          + ([hb.problem()] if hb.problem() else []),
+                          "watching": bool(mon.urls or stall_min or hb.on), "at": datetime.now().strftime("%H:%M:%S")}
                 with lock:
                     state["health"] = health
                 daily_at = _NOTIFY.get("daily_at", "08:30") if channels else ""
+                with lock:
+                    trusted_now = set(state["trusted"])
                 if conn is not None and daily_at and now_ts - last_daily_try >= 1800:
                     now = datetime.now()
                     if daily_due(now, daily_at, get_meta(conn, "last_daily")):
                         last_daily_try = now_ts          # 전부 실패하면 30분 뒤 다시(재시도 폭주 방지)
                         day = (now - timedelta(days=1)).strftime("%Y-%m-%d")
                         lk = dashboard_link(dash_base)
-                        res = send_notification(fmt_daily_msg(daily_report(conn, day, ipcache, health), lk, dash_local),
-                                                link=lk)
+                        rep = daily_report(conn, day, ipcache, health, trusted=trusted_now, show_internal=_SHOW_INTERNAL)
+                        res = send_notification(fmt_daily_msg(rep, lk, dash_local), link=lk)
                         if any(v == "ok" for v in res.values()):
                             set_meta(conn, "last_daily", now.strftime("%Y-%m-%d"))
+                # 주간(월요일)·월간(1일) 보고 — 설정 notify.weekly / notify.monthly 가 false 면 끔(기본 켬)
+                if conn is not None and daily_at:
+                    now = datetime.now()
+                    for pk, period in (("weekly", prev_week), ("monthly", prev_month)):
+                        if _NOTIFY.get(pk, True) is False or now_ts - last_period_try.get(pk, 0.0) < 1800:
+                            continue
+                        p_start, p_end, p_key = period(now)
+                        if not period_due(now, daily_at, get_meta(conn, f"last_{pk}"), p_key):
+                            continue
+                        last_period_try[pk] = now_ts
+                        lk = dashboard_link(dash_base)
+                        rep = period_report(conn, p_start, p_end, ipcache, trusted=trusted_now,
+                                            show_internal=_SHOW_INTERNAL)
+                        res = send_notification(fmt_period_msg(rep, pk, lk, dash_local), link=lk)
+                        if any(v == "ok" for v in res.values()):
+                            set_meta(conn, f"last_{pk}", p_key)
                 # 자가 백업 — 재시작해도 두 번 안 하게 meta 의 시각을 기준으로
                 if bk_on and bk_dir:
                     if last_backup_ts == 0.0:
@@ -4521,6 +4835,12 @@ def run_dashboard(a):
     threading.Thread(target=notifier, daemon=True).start()       # 알림·감시 스레드
     if notify_channels():
         print(f"🔔 알림 켜짐: {'·'.join(notify_channels())} (매일 요약 {_NOTIFY.get('daily_at', '08:30')})")
+    if _HEARTBEAT.get("url"):
+        if heartbeat_url_ok(_HEARTBEAT["url"]):
+            print(f"💓 생존 신호 켜짐: {urllib.parse.urlsplit(_HEARTBEAT['url']).hostname} "
+                  f"({_HEARTBEAT.get('every_minutes', 5)}분마다)")
+        else:
+            print("⚠ 생존 신호 주소가 https 가 아니라서 끕니다(인터넷으로 나가는 신호는 암호화 필수)")
     if _HEALTH.get("urls") or _HEALTH.get("log_stall_minutes"):
         print(f"🩺 감시: 사이트 {len(_HEALTH.get('urls') or [])}곳, 로그 멈춤 {_HEALTH.get('log_stall_minutes', 0)}분")
     srv = ThreadingHTTPServer((a.host, a.dashboard), Handler)
