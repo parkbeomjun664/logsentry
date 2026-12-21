@@ -2119,5 +2119,153 @@ class TestGeoMap(unittest.TestCase):
         self.assertNotIn("XK", d)                       # 좌표 없는 나라(코소보 XK)는 제외
         self.assertNotIn("KR", d)                       # 사내(192.168)는 _is_internal 로 제외
 
+
+class TestDbBackup(unittest.TestCase):
+    """[R0] 업무 DB 매일 자동 백업 — 진짜 docker 대신 '가짜 실행기'로 성공·실패·이상을 재현한다."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        self.dir = os.path.join(self.tmp, "bk")
+        self.off = os.path.join(self.tmp, "nas")
+        self.cfg = {"container": "mes-db", "database": "mesdb", "user": "postgres",
+                    "dir": self.dir, "offsite_dir": self.off, "min_bytes": 1000, "keep": 3, "keep_monthly": 2}
+        self.calls = []
+        self.dump_rc, self.dump_body, self.tables = 0, b"PGDMP" + b"x" * 5000, 40
+
+    def runner(self, args, stdin_path=None, stdout_path=None, timeout=0):
+        self.calls.append(list(args))
+        if "pg_dump" in args:
+            with open(stdout_path, "wb") as f:
+                f.write(self.dump_body)
+            return self.dump_rc, "", ("" if self.dump_rc == 0 else 'pg_dump: error: connection failed')
+        if "pg_restore" in args:
+            listing = ";\n; Archive created\n" + "".join(
+                f"{3000 + i}; 0 16385 TABLE DATA public t{i} postgres\n" for i in range(self.tables))
+            return 0, listing, ""
+        raise AssertionError(args)
+
+    @staticmethod
+    def put(path, data):
+        with open(path, "wb") as f:
+            f.write(data)
+
+    @staticmethod
+    def text(path):
+        with open(path, encoding="ascii") as f:
+            return f.read()
+
+    def run_once(self, when, **kw):
+        cfg = dict(self.cfg, **kw)
+        return logsentry.db_backup_once(cfg, runner=self.runner, now=when, disk_free=lambda p: 10 * 2**30)
+
+    def test_ok_makes_verified_dump_and_offsite_copy(self):
+        r = self.run_once(datetime(2026, 12, 21, 2, 30))
+        self.assertEqual(r["status"], "ok", r)
+        self.assertEqual(os.path.basename(r["file"]), "infoguard-mesdb-20261221-023000.dump")
+        self.assertEqual(r["tables"], 40)
+        for d in (self.dir, self.off):                    # 이 서버 + 서버 밖 둘 다, 지문 파일까지
+            self.assertTrue(os.path.exists(os.path.join(d, "infoguard-mesdb-20261221-023000.dump")))
+            self.assertIn(r["sha256"], self.text(os.path.join(d, "infoguard-mesdb-20261221-023000.dump.sha256")))
+        self.assertEqual([f for f in os.listdir(self.dir) if f.endswith(".part")], [])
+        st = logsentry.load_dbb_status(self.dir)
+        self.assertEqual(st["last_ok"]["file"], r["file"])
+        dump_cmd = self.calls[0]
+        self.assertEqual(dump_cmd[:3], ["docker", "exec", "mes-db"])  # 셸 없이 인자 목록 그대로
+        self.assertIn("-Fc", dump_cmd)
+        self.assertIn("-w", dump_cmd)                     # 비밀번호를 묻지 말고 실패
+        self.assertNotIn("-t", dump_cmd)                  # 터미널 모드는 바이너리를 깨뜨린다
+
+    def test_bad_names_are_refused_before_running(self):
+        for bad in ("mes;del", "a b", "", "-rm", "$(x)"):
+            r = self.run_once(datetime(2026, 12, 21, 3, 0), container=bad)
+            self.assertEqual(r["status"], "fail")
+            self.assertIn("설정 오류", r["problem"])
+        self.assertEqual(self.calls, [])                  # 명령은 한 번도 실행되지 않음
+        _, errs = logsentry.dbb_settings(dict(self.cfg, offsite_dir=self.dir))
+        self.assertTrue(any("같음" in e for e in errs))    # 서버 밖 사본이 같은 폴더면 거절
+
+    def test_dump_failure_leaves_no_partial_and_keeps_old(self):
+        for d in range(1, 6):                              # 5일치 성공(보관 3개)
+            self.run_once(datetime(2026, 12, d, 2, 30))
+        before = sorted(os.listdir(self.dir))
+        self.dump_rc = 1
+        r = self.run_once(datetime(2026, 12, 6, 2, 30))
+        self.assertEqual(r["status"], "fail")
+        self.assertIn("pg_dump 실패", r["problem"])
+        after = sorted(os.listdir(self.dir))
+        self.assertEqual(before, after)                    # 실패한 날엔 아무것도 안 지우고, 반쪽 파일도 안 남김
+        self.assertEqual(logsentry.load_dbb_status(self.dir)["last"]["status"], "fail")
+
+    def test_garbage_or_tiny_dump_fails_verification(self):
+        self.dump_body = b"HELLO" + b"x" * 5000           # 머리표가 PGDMP 가 아님
+        r = self.run_once(datetime(2026, 12, 21, 2, 30))
+        self.assertIn("PGDMP", r["problem"])
+        self.dump_body = b"PGDMP"                          # 너무 작음
+        r = self.run_once(datetime(2026, 12, 21, 4, 30))
+        self.assertIn("너무 작음", r["problem"])
+        self.dump_body, self.tables = b"PGDMP" + b"x" * 5000, 0
+        r = self.run_once(datetime(2026, 12, 21, 6, 30))
+        self.assertIn("TABLE DATA", r["problem"])          # 목차에 표가 없음
+        self.assertFalse([f for f in os.listdir(self.dir) if f.endswith(".dump")])
+
+    def test_sudden_shrink_is_flagged(self):
+        self.run_once(datetime(2026, 12, 20, 2, 30))
+        self.dump_body, self.tables = b"PGDMP" + b"x" * 1500, 12   # 누가 데이터를 지운 뒤
+        r = self.run_once(datetime(2026, 12, 21, 2, 30))
+        self.assertEqual(r["status"], "warn")
+        self.assertTrue(any("줄었음" in n and "지워졌는지" in n for n in r["notes"]))
+        self.assertTrue(any("표 개수" in n for n in r["notes"]))
+        self.assertIn("🟠", logsentry.fmt_dbb_msg(r))
+
+    def test_rotation_touches_only_own_files_and_keeps_monthly(self):
+        os.makedirs(self.dir)
+        manual = "mesdb-before-V459-20261214-2213.dump"   # 사람이 만든 배포 전 백업
+        self.put(os.path.join(self.dir, manual), b"PGDMP")
+        days = [datetime(2026, 10, 5), datetime(2026, 10, 20), datetime(2026, 11, 3), datetime(2026, 11, 18),
+                datetime(2026, 12, 1), datetime(2026, 12, 2), datetime(2026, 12, 3), datetime(2026, 12, 4)]
+        for d in days:
+            self.run_once(d.replace(hour=2, minute=30))
+        left = sorted(f for f in os.listdir(self.dir) if f.endswith(".dump"))
+        self.assertIn(manual, left)                        # 절대 안 지움
+        mine = [f for f in left if f.startswith("infoguard-")]
+        # 최근 3개(12-02·03·04) + 그 이전 달마다 첫 백업 2달치(11-03·12-01) — 10월은 3달 전이라 정리
+        self.assertEqual([f[16:24] for f in mine], ["20261103", "20261201", "20261202", "20261203", "20261204"])
+        self.assertEqual(len([f for f in os.listdir(self.dir) if f.endswith(".sha256")]), 5)
+
+    def test_offsite_missing_or_unwritable_is_warning(self):
+        r = self.run_once(datetime(2026, 12, 21, 2, 30), offsite_dir="")
+        self.assertEqual((r["status"], r["offsite"]), ("warn", "none"))
+        blocker = os.path.join(self.tmp, "not-a-folder")
+        self.put(blocker, b"x")                      # 폴더 자리에 파일 → 쓰기 실패(NAS 끊김 흉내)
+        r = self.run_once(datetime(2026, 12, 21, 4, 30), offsite_dir=os.path.join(blocker, "sub"))
+        self.assertEqual((r["status"], r["offsite"]), ("warn", "fail"))
+        self.assertTrue(os.path.exists(r["file"]))          # 이 서버 백업은 그대로 성공
+
+    def test_low_disk_refused_and_lock_blocks_parallel(self):
+        r = logsentry.db_backup_once(self.cfg, runner=self.runner, now=datetime(2026, 12, 21, 2, 30),
+                                     disk_free=lambda p: 10 * 2**20)
+        self.assertIn("공간 부족", r["problem"])
+        self.assertEqual(self.calls, [])
+        self.put(os.path.join(self.dir, logsentry._DBB_LOCK), b"123")
+        r = self.run_once(datetime(2026, 12, 21, 3, 30))
+        self.assertIn("실행 중", r["problem"])
+
+    def test_due_and_traffic_light(self):
+        s, _ = logsentry.dbb_settings(dict(self.cfg, enabled=True, at="02:30"))
+        self.assertFalse(logsentry.dbb_due(datetime(2026, 12, 21, 2, 0), s, {}))     # 시각 전
+        self.assertTrue(logsentry.dbb_due(datetime(2026, 12, 21, 2, 31), s, {}))
+        ok = {"last_ok": {"at": "2026-12-21T02:31:00"}, "last": {"at": "2026-12-21T02:31:00", "status": "ok"}}
+        self.assertFalse(logsentry.dbb_due(datetime(2026, 12, 21, 9, 0), s, ok))     # 오늘 이미 성공
+        fail = {"last_ok": {"at": "2026-12-20T02:31:00"}, "last": {"at": "2026-12-21T02:31:00", "status": "fail", "problem": "pg_dump 실패: x"}}
+        self.assertFalse(logsentry.dbb_due(datetime(2026, 12, 21, 3, 0), s, fail))   # 실패 직후
+        self.assertTrue(logsentry.dbb_due(datetime(2026, 12, 21, 4, 40), s, fail))   # 2시간 뒤 재시도
+        self.assertIn("최근 DB 백업 실패", logsentry.dbb_problem(s, fail, datetime(2026, 12, 21, 3, 0)))
+        self.assertIn("시간째", logsentry.dbb_problem(s, fail, datetime(2026, 12, 22, 12, 0)))
+        self.assertEqual(logsentry.dbb_problem(s, ok, datetime(2026, 12, 21, 9, 0)), "")
+        off, _ = logsentry.dbb_settings(dict(self.cfg, enabled=False))
+        self.assertFalse(logsentry.dbb_due(datetime(2026, 12, 21, 9, 0), off, {}))   # 기본 꺼짐
+        self.assertEqual(logsentry.dbb_problem(off, fail, datetime(2026, 12, 22)), "")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

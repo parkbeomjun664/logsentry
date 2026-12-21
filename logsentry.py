@@ -122,7 +122,7 @@ def load_config(path):
     코드를 고치지 않고 회사마다 탐침 경로·도구 지문·신뢰 IP·문턱을 바꾸게 한다.
     파일이 없거나 읽기 실패하면 조용히 기본값을 쓴다(도구가 멈추지 않게).
     """
-    global _TOOL_UA, _PROBE_PATHS, _AI_PROBE_PATHS, _HONEY_PATHS, _SKIP, _TRUSTED_IPS, _AUTH_STATUSES, _AUTH_PATHS, _SUSPICIOUS_HEADERS, _BRAND, _BRAND_LOGO, _IP_LOOKUP, _SECRET_PATHS, _NOTIFY, _HEALTH, _SHOW_INTERNAL, _BACKUP, _HEARTBEAT
+    global _TOOL_UA, _PROBE_PATHS, _AI_PROBE_PATHS, _HONEY_PATHS, _SKIP, _TRUSTED_IPS, _AUTH_STATUSES, _AUTH_PATHS, _SUSPICIOUS_HEADERS, _BRAND, _BRAND_LOGO, _IP_LOOKUP, _SECRET_PATHS, _NOTIFY, _HEALTH, _SHOW_INTERNAL, _BACKUP, _HEARTBEAT, _DB_BACKUP
     thresholds = dict(DEFAULT_THRESHOLDS)
     thresholds["webhook"] = ""   # 알림 웹훅 주소(선택) — 설정 파일로 덮어씀
     if not path or not os.path.exists(path):
@@ -173,6 +173,8 @@ def load_config(path):
         _HEALTH = dict(cfg["health"])
     if isinstance(cfg.get("backup"), dict):          # 흔적 DB 자가 백업
         _BACKUP = dict(cfg["backup"])
+    if isinstance(cfg.get("db_backup"), dict):       # [R0] 업무 DB 매일 자동 백업
+        _DB_BACKUP = dict(cfg["db_backup"])
     if isinstance(cfg.get("heartbeat"), str):        # 외부 생존 신호 — 주소만 적어도 됨
         _HEARTBEAT = {"url": cfg["heartbeat"]}
     elif isinstance(cfg.get("heartbeat"), dict):
@@ -2768,6 +2770,342 @@ def set_meta(conn, key, value):
     conn.commit()
 
 
+# ──────────────────────────────────────────────────────────────────────────
+# [R0] 업무 DB 매일 자동 백업 — 랜섬웨어·실수 삭제·디스크 고장에 대비한 '여벌 열쇠'
+#   흐름: pg_dump(도커 컨테이너 안) → 검사(크기·머리표·목차·표 개수) → 지문(sha256)
+#         → 서버 밖 폴더에 사본 → 오래된 것 정리 → 결과 기록(+실패·이상 시 알림)
+#   안전장치:
+#   · 기본 꺼짐(enabled:false) — 운영 서버는 승인 뒤에만 켠다. --db-backup 으로 수동 1회 실행은 가능.
+#   · 셸을 거치지 않고 실행 + 컨테이너·DB·사용자 이름은 영문·숫자·_.- 만 허용(설정값이 명령으로 해석될 일 없음).
+#   · 비밀번호를 받지 않는다 — 컨테이너 안 로컬 접속(-w: 묻지 말고 실패)으로만 뜬다.
+#   · 지우는 건 이 기능이 만든 'infoguard-<DB>-날짜-시각.dump' 뿐 — 사람이 만든 다른 백업은 절대 안 건드림.
+#   · 실패한 날엔 정리하지 않는다(실패가 이어져도 옛 백업이 사라지지 않게). 달마다 1개는 더 오래 남긴다.
+#   · 크기·표 개수가 갑자기 줄면 경고 — 누가 데이터를 지운 뒤라면 '빈 백업'이 좋은 백업을 밀어내지 않게 사람이 보게.
+# ──────────────────────────────────────────────────────────────────────────
+_DB_BACKUP = {}       # 설정 "db_backup": {...} — 아래 DBB_DEFAULTS 참고
+_DBB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
+_DBB_STATUS = "infoguard-db-backup.json"   # 결과 기록(최근 30번) — 백업 폴더 안
+_DBB_LOCK = ".infoguard-db-backup.lock"    # 동시에 두 번 돌지 않게
+DBB_DEFAULTS = {
+    "enabled": False,          # 매일 자동 실행 여부(상황판 모드에서). 수동 --db-backup 은 이 값과 무관
+    "docker": "docker",        # docker 실행 파일(예약 작업 환경에 PATH 가 없으면 전체 경로)
+    "container": "",           # DB 컨테이너 이름
+    "database": "",            # DB 이름
+    "user": "postgres",        # DB 사용자(비밀번호 아님)
+    "dir": "",                 # 1차 보관 폴더(이 서버)
+    "offsite_dir": "",         # 서버 밖 사본 폴더(NAS·다른 PC 공유 폴더·외장 디스크) — 비우면 경고만
+    "at": "02:30",             # 매일 실행 시각
+    "keep": 14,                # 최근 몇 개를 남길지(하루 1번이면 2주)
+    "keep_monthly": 6,         # 그보다 오래된 것 중 '달마다 첫 백업'을 몇 달치 더 남길지
+    "min_bytes": 100000,       # 이보다 작으면 실패로 봄(빈 백업 방지)
+    "shrink_warn": 0.5,        # 지난 성공보다 이 비율 미만으로 줄면 경고
+    "max_age_hours": 30,       # 마지막 성공이 이보다 오래되면 신호등에 '문제'
+    "timeout_minutes": 30,     # pg_dump 최대 대기
+}
+
+
+def dbb_settings(raw=None):
+    """설정을 기본값과 합치고 검사 → (설정, 문제 목록). 문제가 있으면 실행하지 않는다."""
+    s = dict(DBB_DEFAULTS)
+    s.update(raw if isinstance(raw, dict) else (_DB_BACKUP or {}))
+    errs = []
+    for k, label in (("container", "컨테이너 이름"), ("database", "DB 이름"), ("user", "DB 사용자")):
+        if not _DBB_NAME_RE.match(str(s.get(k) or "")):
+            errs.append(f"{label}({k})가 비었거나 허용 안 되는 글자가 있음 — 영문·숫자·_ . - 만")
+    s["dir"] = str(s.get("dir") or "").strip()
+    s["offsite_dir"] = str(s.get("offsite_dir") or "").strip()
+    if not s["dir"]:
+        errs.append("보관 폴더(dir)가 비었음")
+    elif s["offsite_dir"] and os.path.normcase(os.path.abspath(s["dir"])) == os.path.normcase(os.path.abspath(s["offsite_dir"])):
+        errs.append("서버 밖 사본 폴더(offsite_dir)가 보관 폴더와 같음 — 다른 장소여야 의미가 있음")
+    for k in ("keep", "keep_monthly", "min_bytes", "max_age_hours", "timeout_minutes"):
+        try:
+            s[k] = max(0, int(s[k]))
+        except (TypeError, ValueError):
+            errs.append(f"{k} 는 숫자여야 함")
+    if s.get("keep", 0) < 1:
+        errs.append("keep 은 1 이상(최소 1개는 남겨야 함)")
+    try:
+        s["shrink_warn"] = float(s["shrink_warn"])
+    except (TypeError, ValueError):
+        errs.append("shrink_warn 은 0~1 사이 숫자")
+    try:
+        hh, mm = (int(x) for x in str(s.get("at") or "").split(":"))
+        if not (0 <= hh < 24 and 0 <= mm < 60):
+            raise ValueError
+    except ValueError:
+        errs.append("at 은 '02:30' 같은 시:분")
+    return s, errs
+
+
+def _dbb_run(args, stdin_path=None, stdout_path=None, timeout=1800):
+    """명령 실행(셸 없음) → (종료코드, 표준출력 글, 표준오류 글). stdout_path 가 있으면 출력은 그 파일로(바이트 그대로)."""
+    fin = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
+    fout = open(stdout_path, "wb") if stdout_path else subprocess.PIPE
+    try:
+        p = subprocess.run(args, stdin=fin, stdout=fout, stderr=subprocess.PIPE, timeout=timeout,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        out = "" if stdout_path else _decode_cmd_output(p.stdout)
+        return p.returncode, out, _decode_cmd_output(p.stderr)
+    finally:
+        for f in (fin, fout):
+            if hasattr(f, "close"):
+                f.close()
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _dbb_pattern(db):
+    return re.compile(r"^infoguard-" + re.escape(db) + r"-(\d{8})-(\d{6})\.dump$")
+
+
+def load_dbb_status(folder):
+    try:
+        with open(os.path.join(folder, _DBB_STATUS), encoding="utf-8") as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_dbb_status(folder, res):
+    st = load_dbb_status(folder)
+    st["last"] = res
+    if res.get("status") in ("ok", "warn"):
+        st["last_ok"] = res
+    st["history"] = ([res] + list(st.get("history") or []))[:30]
+    tmp = os.path.join(folder, _DBB_STATUS + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, os.path.join(folder, _DBB_STATUS))
+
+
+def verify_dump(path, s, runner=_dbb_run):
+    """덤프가 '되살릴 수 있는 모양'인지 → (통과?, 표 개수, 문제). 실제 DB 에 복원하지는 않는다(목차만 읽음)."""
+    size = os.path.getsize(path)
+    if size < s["min_bytes"]:
+        return False, 0, f"파일이 너무 작음({size:,} 바이트 < 기준 {s['min_bytes']:,})"
+    with open(path, "rb") as f:
+        if f.read(5) != b"PGDMP":
+            return False, 0, "PostgreSQL 백업 파일 머리표(PGDMP)가 없음 — 깨졌거나 다른 내용"
+    try:
+        rc, out, err = runner([s["docker"], "exec", "-i", s["container"], "pg_restore", "-l"],
+                              stdin_path=path, timeout=600)
+    except subprocess.TimeoutExpired:
+        return False, 0, "목차 읽기(pg_restore -l) 시간 초과"
+    except OSError as e:
+        return False, 0, f"목차 읽기를 실행하지 못함: {type(e).__name__}"
+    if rc != 0:
+        return False, 0, "목차 읽기 실패(파일이 깨졌을 수 있음): " + _clip(err, 160)
+    tables = sum(1 for ln in out.splitlines() if not ln.startswith(";") and " TABLE DATA " in ln)
+    if tables == 0:
+        return False, 0, "목차에 표 자료(TABLE DATA)가 하나도 없음"
+    return True, tables, ""
+
+
+def rotate_dumps(folder, db, keep, keep_monthly=0):
+    """이 기능이 만든 덤프만 정리 — 최근 keep 개 + 그 이전 '달마다 첫 백업' keep_monthly 달치를 남긴다. 지운 이름 목록."""
+    pat = _dbb_pattern(db)
+    try:
+        names = sorted(n for n in os.listdir(folder) if pat.match(n))   # 이름에 날짜·시각 → 이름순 = 시간순
+    except OSError:
+        return []
+    if keep < 1 or len(names) <= keep:
+        return []
+    older = names[:-keep]
+    firsts = {}
+    for n in older:                                   # 달마다 가장 이른 것
+        firsts.setdefault(pat.match(n).group(1)[:6], n)
+    monthly = set(sorted(firsts.values())[-keep_monthly:]) if keep_monthly > 0 else set()
+    removed = []
+    for n in older:
+        if n in monthly:
+            continue
+        for f in (n, n + ".sha256"):
+            try:
+                os.remove(os.path.join(folder, f))
+            except OSError:
+                pass
+        removed.append(n)
+    return removed
+
+
+def _copy_verified(src, dest_dir, sha):
+    """서버 밖 폴더로 복사 → 복사본 지문까지 같아야 성공. (성공?, 설명)"""
+    os.makedirs(dest_dir, exist_ok=True)
+    name = os.path.basename(src)
+    part = os.path.join(dest_dir, name + ".part")
+    shutil.copyfile(src, part)
+    if _sha256_file(part) != sha:
+        os.remove(part)
+        return False, "복사본 지문이 원본과 다름(복사 중 손상)"
+    os.replace(part, os.path.join(dest_dir, name))
+    with open(os.path.join(dest_dir, name + ".sha256"), "w", encoding="ascii") as f:
+        f.write(f"{sha}  {name}\n")
+    return True, "복사·지문 일치"
+
+
+def _dbb_acquire(folder, stale_seconds=3 * 3600):
+    lock = os.path.join(folder, _DBB_LOCK)
+    try:
+        if os.path.exists(lock) and time.time() - os.path.getmtime(lock) > stale_seconds:
+            os.remove(lock)                          # 예전 실행이 비정상 종료하며 남긴 잠금
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+        return lock
+    except OSError:
+        return ""
+
+
+def db_backup_once(raw=None, runner=_dbb_run, now=None, disk_free=None):
+    """한 번 백업 → 결과 dict(status: ok|warn|fail, problem, notes, file, bytes, tables, sha256, offsite, removed)."""
+    now = now or datetime.now()
+    res = {"at": now.isoformat(timespec="seconds"), "status": "fail", "problem": "", "notes": [],
+           "file": "", "bytes": 0, "tables": 0, "sha256": "", "offsite": "", "removed": 0}
+    s, errs = dbb_settings(raw)
+    if errs:
+        res["problem"] = "설정 오류: " + " / ".join(errs)
+        return res                                    # 폴더도 모르니 기록 없이 돌려준다
+    folder = s["dir"]
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError as e:
+        res["problem"] = f"보관 폴더를 만들 수 없음: {type(e).__name__}"
+        return res
+    lock = _dbb_acquire(folder)
+    if not lock:
+        res["problem"] = "다른 백업이 실행 중(잠금 파일 있음)"
+        return res
+    part = ""
+    try:
+        prev = load_dbb_status(folder).get("last_ok") or {}
+        free = (disk_free or (lambda p: shutil.disk_usage(p).free))(folder)
+        need = max(500 * 1024 * 1024, 3 * int(prev.get("bytes") or 0))
+        if free < need:
+            res["problem"] = f"보관 폴더 남은 공간 부족({free // 2**20:,}MB < 필요 {need // 2**20:,}MB)"
+            return res
+        name = f"infoguard-{s['database']}-{now:%Y%m%d-%H%M%S}.dump"
+        dest = os.path.join(folder, name)
+        part = dest + ".part"
+        try:
+            rc, _, err = runner([s["docker"], "exec", s["container"], "pg_dump", "-U", s["user"],
+                                 "-d", s["database"], "-Fc", "-w"],
+                                stdout_path=part, timeout=s["timeout_minutes"] * 60)
+        except FileNotFoundError:
+            res["problem"] = "docker 프로그램을 찾지 못함 — 설정 docker 에 전체 경로를 넣어 보세요"
+            return res
+        except subprocess.TimeoutExpired:
+            res["problem"] = f"백업이 {s['timeout_minutes']}분 안에 끝나지 않음"
+            return res
+        if rc != 0:
+            hint = " (도커에 연결 못 함 — Docker 가 꺼졌거나 이 계정에 권한 없음)" if "docker" in err.lower() and "pipe" in err.lower() else ""
+            res["problem"] = "pg_dump 실패: " + _clip(err or f"종료코드 {rc}", 200) + hint
+            return res
+        ok, tables, problem = verify_dump(part, s, runner)
+        if not ok:
+            res["problem"] = "검사 실패: " + problem
+            return res
+        os.replace(part, dest)
+        part = ""
+        sha = _sha256_file(dest)
+        with open(dest + ".sha256", "w", encoding="ascii") as f:
+            f.write(f"{sha}  {name}\n")
+        res.update(file=dest, bytes=os.path.getsize(dest), tables=tables, sha256=sha)
+        # 지난 성공과 비교 — 크게 줄었으면 데이터가 지워진 뒤일 수 있다
+        pb, pt = int(prev.get("bytes") or 0), int(prev.get("tables") or 0)
+        if pb and res["bytes"] < pb * s["shrink_warn"]:
+            res["notes"].append(f"크기가 지난번의 {res['bytes'] * 100 // pb}%로 줄었음({pb:,}→{res['bytes']:,} 바이트) — 데이터가 지워졌는지 확인")
+        if pt and tables < pt:
+            res["notes"].append(f"표 개수가 줄었음({pt}→{tables})")
+        # 서버 밖 사본 — 같은 서버에만 있으면 랜섬웨어가 함께 잠근다
+        if s["offsite_dir"]:
+            try:
+                ok_copy, detail = _copy_verified(dest, s["offsite_dir"], sha)
+            except OSError as e:
+                ok_copy, detail = False, f"서버 밖 폴더에 쓰지 못함: {type(e).__name__}"
+            res["offsite"] = "ok" if ok_copy else "fail"
+            if ok_copy:
+                res["removed"] += len(rotate_dumps(s["offsite_dir"], s["database"], s["keep"], s["keep_monthly"]))
+            else:
+                res["notes"].append(detail)
+        else:
+            res["offsite"] = "none"
+            res["notes"].append("서버 밖 사본 폴더(offsite_dir)가 설정되지 않음 — 이 서버에만 있음")
+        res["removed"] += len(rotate_dumps(folder, s["database"], s["keep"], s["keep_monthly"]))
+        res["status"] = "warn" if res["notes"] else "ok"
+        return res
+    finally:
+        if part and os.path.exists(part):
+            try:
+                os.remove(part)                       # 반쯤 만든 파일은 남기지 않는다
+            except OSError:
+                pass
+        try:
+            _save_dbb_status(folder, res)
+        except OSError as e:
+            print(f"⚠ 백업 결과 기록 실패: {type(e).__name__}")
+        try:
+            os.remove(lock)
+        except OSError:
+            pass
+
+
+def dbb_due(now, s, status, retry_minutes=120):
+    """오늘 자동 백업을 돌릴 때인가 — 설정 시각이 지났고, 오늘 성공 기록이 없고, 방금 실패하지 않았으면."""
+    if not s.get("enabled"):
+        return False
+    hh, mm = (int(x) for x in str(s["at"]).split(":"))
+    if (now.hour, now.minute) < (hh, mm):
+        return False
+    today = now.strftime("%Y-%m-%d")
+    if str((status.get("last_ok") or {}).get("at", ""))[:10] == today:
+        return False
+    last = str((status.get("last") or {}).get("at", ""))
+    if last[:10] == today:
+        try:
+            if (now - datetime.fromisoformat(last)).total_seconds() < retry_minutes * 60:
+                return False                          # 실패 직후 — 2시간 뒤 다시
+        except ValueError:
+            pass
+    return True
+
+
+def dbb_problem(s, status, now):
+    """신호등·매일 요약의 '감시 이상' 줄에 넣을 말(정상이면 빈 문자열)."""
+    if not s.get("enabled"):
+        return ""
+    last, ok = status.get("last") or {}, status.get("last_ok") or {}
+    if ok.get("at"):
+        try:
+            hours = (now - datetime.fromisoformat(ok["at"])).total_seconds() / 3600
+        except ValueError:
+            hours = 0
+        if hours > s["max_age_hours"]:
+            return f"DB 백업이 {int(hours)}시간째 성공 못 함(마지막 성공 {ok['at'][5:16].replace('T', ' ')})"
+    if last.get("status") == "fail":
+        return "최근 DB 백업 실패: " + _clip(last.get("problem", ""), 100)
+    return ""
+
+
+def fmt_dbb_msg(res):
+    """알림 문구 — 실패는 🔴, 됐지만 확인할 것이 있으면 🟠, 정상은 🟢."""
+    if res["status"] == "fail":
+        return f"[{_BRAND}] 🔴 DB 백업 실패\n{res['problem']}\n(옛 백업은 지우지 않았습니다. 자동 실행이면 2시간 뒤 다시 시도합니다)"
+    head = "🟠 DB 백업 완료 — 확인 필요" if res["status"] == "warn" else "🟢 DB 백업 완료"
+    lines = [f"[{_BRAND}] {head}",
+             f"{os.path.basename(res['file'])} · {res['bytes'] / 2**20:.1f}MB · 표 {res['tables']}개 · "
+             f"서버 밖 사본 {'있음' if res['offsite'] == 'ok' else '없음'}"]
+    lines += [f"· {n}" for n in res["notes"]]
+    return "\n".join(lines)
+
+
 def build_dashboard_payload(results, dist, timeline=None):
     """탐지 결과(dict) → 화면이 읽을 JSON-안전 자료. '자료/보여주기 분리' 원칙 그대로.
 
@@ -4609,6 +4947,23 @@ def run_dashboard(a):
         bk_every = max(1, int(_bk.get("every_hours", 24))) * 3600
         bk_keep = int(_bk.get("keep", 14))
         last_backup_ts = 0.0
+        # [R0] 업무 DB 매일 자동 백업 — 설정이 잘못됐으면 켜지 않고 이유를 신호등에 띄운다
+        dbb_s, dbb_errs = dbb_settings()
+        dbb_on = bool(dbb_s.get("enabled")) and not dbb_errs
+        dbb_running = threading.Event()
+        dbb_cfg_problem = ("DB 자동 백업 설정 오류: " + " / ".join(dbb_errs)) if dbb_s.get("enabled") and dbb_errs else ""
+
+        def _dbb_job():
+            try:
+                res = db_backup_once(dbb_s)
+                print(("💾 DB 백업 " + {"ok": "완료", "warn": "완료(확인 필요)", "fail": "실패"}[res["status"]])
+                      + (f": {res['file']}" if res["file"] else f": {res['problem']}"))
+                if res["status"] != "ok" and notify_channels():
+                    send_notification(fmt_dbb_msg(res))
+            except Exception as e:  # noqa: BLE001 — 백업이 실패해도 상황판은 멈추지 않는다
+                print(f"⚠ DB 백업 중 예외(무시하고 계속): {type(e).__name__}: {e}")
+            finally:
+                dbb_running.clear()
 
         def _epoch(ts):
             try:
@@ -4648,9 +5003,17 @@ def run_dashboard(a):
                     print({"ok": f"💓 생존 신호 정상 전송({hb.host()})",
                            "stale": "⚠ 로그 읽기가 멈춰 생존 신호를 끊었습니다(외부 감시 서비스가 알릴 것)",
                            "fail": "⚠ 생존 신호 전송 실패 — 인터넷·주소 확인(다음 차례에 다시)"}[hb_change])
+                dbb_prob = dbb_cfg_problem
+                if dbb_on:
+                    dbb_st = load_dbb_status(dbb_s["dir"])
+                    if not dbb_running.is_set() and dbb_due(datetime.now(), dbb_s, dbb_st):
+                        dbb_running.set()
+                        threading.Thread(target=_dbb_job, daemon=True).start()   # 오래 걸려도 알림을 막지 않게 따로
+                    dbb_prob = dbb_problem(dbb_s, dbb_st, datetime.now())
                 health = {"problems": mon.problems() + ([stall] if stall else [])
-                          + ([hb.problem()] if hb.problem() else []),
-                          "watching": bool(mon.urls or stall_min or hb.on), "at": datetime.now().strftime("%H:%M:%S")}
+                          + ([hb.problem()] if hb.problem() else []) + ([dbb_prob] if dbb_prob else []),
+                          "watching": bool(mon.urls or stall_min or hb.on or dbb_on),
+                          "at": datetime.now().strftime("%H:%M:%S")}
                 with lock:
                     state["health"] = health
                 daily_at = _NOTIFY.get("daily_at", "08:30") if channels else ""
@@ -4877,6 +5240,11 @@ def run_dashboard(a):
                   f"({_HEARTBEAT.get('every_minutes', 5)}분마다)")
         else:
             print("⚠ 생존 신호 주소가 https 가 아니라서 끕니다(인터넷으로 나가는 신호는 암호화 필수)")
+    if _DB_BACKUP.get("enabled"):
+        _s, _e = dbb_settings()
+        print(f"💾 DB 자동 백업 켜짐: 매일 {_s['at']} · {_s['database']} → {_s['dir']}"
+              + (f" + 서버 밖 {_s['offsite_dir']}" if _s["offsite_dir"] else " (서버 밖 사본 없음)")
+              if not _e else "⚠ DB 자동 백업 설정 오류로 끕니다: " + " / ".join(_e))
     if _HEALTH.get("urls") or _HEALTH.get("log_stall_minutes"):
         print(f"🩺 감시: 사이트 {len(_HEALTH.get('urls') or [])}곳, 로그 멈춤 {_HEALTH.get('log_stall_minutes', 0)}분")
     srv = ThreadingHTTPServer((a.host, a.dashboard), Handler)
@@ -4919,6 +5287,8 @@ def main():
                    help="침투 흔적을 영구 저장할 SQLite DB 파일(기본 logsentry.db). 빈 값이면 끔")
     p.add_argument("--notify-test", action="store_true",
                    help="설정 파일의 알림 채널로 시험 메시지를 보내고 결과만 보여준 뒤 끝낸다")
+    p.add_argument("--db-backup", action="store_true",
+                   help="설정 db_backup 대로 업무 DB 를 지금 한 번 백업·검사하고 결과를 보여준 뒤 끝낸다")
     p.add_argument("--show-db", type=int, nargs="?", const=30, metavar="N",
                    help="쌓인 침투 흔적 DB 에서 최근 N건(기본 30)을 표로 보여주고 끝낸다")
     a = p.parse_args()
@@ -4932,6 +5302,13 @@ def main():
         for k, v in r.items():
             print(f"  {k}: {'성공' if v == 'ok' else v}")
         sys.exit(0 if all(v == "ok" for v in r.values()) else 1)
+    if a.db_backup:               # [R0] 업무 DB 수동 백업 1회(시험·비상용) — enabled 와 무관
+        load_config(a.config)
+        res = db_backup_once()
+        print(fmt_dbb_msg(res))
+        if res["removed"]:
+            print(f"  (오래된 자동 백업 {res['removed']}개 정리)")
+        sys.exit(1 if res["status"] == "fail" else 0)
     if a.show_db is not None:     # DB 조회만 하고 끝(상황판 안 켜도 됨)
         print_db(a.db, a.show_db)
         return

@@ -13,5 +13,7 @@
   "comment_webhook": "새 경보를 보낼 웹훅 주소(슬랙/디스코드/범용 HTTP). 비우면 전송 안 함.",
   "webhook": "",
   "comment_thresholds": "경보 문턱. 민감하게 하려면 낮추고, 둔감하게 하려면 올린다. dist_ip=분산 경보용 한 시간창 안 서로 다른 IP 수.",
+  "comment_db_backup": "업무 DB 매일 자동 백업(랜섬웨어 대비). 기본 꺼짐 — 먼저 python logsentry.py --db-backup 으로 수동 시험 후 enabled:true. offsite_dir 는 이 서버가 아닌 곳(NAS·다른 PC 공유 폴더·외장 디스크). 비밀번호는 넣지 않는다(컨테이너 안 로컬 접속).",
+  "db_backup": {"enabled": false, "container": "", "database": "", "user": "postgres", "dir": "", "offsite_dir": "", "at": "02:30", "keep": 14, "keep_monthly": 6},
   "thresholds": {"window": 60, "probe": 5, "auth": 5, "rate": 20, "score": 6, "dist_ip": 5}
 }
