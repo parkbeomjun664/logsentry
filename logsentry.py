@@ -2784,6 +2784,7 @@ def set_meta(conn, key, value):
 # ──────────────────────────────────────────────────────────────────────────
 _DB_BACKUP = {}       # 설정 "db_backup": {...} — 아래 DBB_DEFAULTS 참고
 _DBB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
+_DBB_TABLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}(\.[A-Za-z_][A-Za-z0-9_]{0,62})?$")   # 표 이름(스키마.표)
 _DBB_STATUS = "infoguard-db-backup.json"   # 결과 기록(최근 30번) — 백업 폴더 안
 _DBB_LOCK = ".infoguard-db-backup.lock"    # 동시에 두 번 돌지 않게
 DBB_DEFAULTS = {
@@ -2801,6 +2802,7 @@ DBB_DEFAULTS = {
     "shrink_warn": 0.5,        # 지난 성공보다 이 비율 미만으로 줄면 경고
     "max_age_hours": 30,       # 마지막 성공이 이보다 오래되면 신호등에 '문제'
     "timeout_minutes": 30,     # pg_dump 최대 대기
+    "exclude_table_data": [],  # 구조는 남기고 '내용'만 뺄 표(예: API 키가 든 설정 표) — 서버 밖 사본에 비밀이 실려 나가지 않게
 }
 
 
@@ -2823,6 +2825,11 @@ def dbb_settings(raw=None):
             s[k] = max(0, int(s[k]))
         except (TypeError, ValueError):
             errs.append(f"{k} 는 숫자여야 함")
+    ex = s.get("exclude_table_data") or []
+    if not isinstance(ex, list) or not all(_DBB_TABLE_RE.match(str(t)) for t in ex):
+        errs.append("exclude_table_data 는 표 이름 목록(영문·숫자·_ , '스키마.표' 형식)")
+        ex = []
+    s["exclude_table_data"] = [str(t) for t in ex]
     if s.get("keep", 0) < 1:
         errs.append("keep 은 1 이상(최소 1개는 남겨야 함)")
     try:
@@ -2836,6 +2843,15 @@ def dbb_settings(raw=None):
     except ValueError:
         errs.append("at 은 '02:30' 같은 시:분")
     return s, errs
+
+
+def dbb_dump_args(s):
+    """pg_dump 명령(인자 목록 — 셸 안 거침).
+    ※ --no-owner·--no-privileges 는 넣지 않는다 — 압축 형식(-Fc)에선 pg_dump 가 무시한다(실측 확인).
+       소유자·권한을 빼고 되살리려면 '복원할 때' pg_restore --no-owner --no-privileges 로."""
+    args = [s["docker"], "exec", s["container"], "pg_dump", "-U", s["user"], "-d", s["database"], "-Fc", "-w"]
+    args += [f"--exclude-table-data={t}" for t in s.get("exclude_table_data") or []]
+    return args
 
 
 def _dbb_run(args, stdin_path=None, stdout_path=None, timeout=1800):
@@ -2995,9 +3011,7 @@ def db_backup_once(raw=None, runner=_dbb_run, now=None, disk_free=None):
         dest = os.path.join(folder, name)
         part = dest + ".part"
         try:
-            rc, _, err = runner([s["docker"], "exec", s["container"], "pg_dump", "-U", s["user"],
-                                 "-d", s["database"], "-Fc", "-w"],
-                                stdout_path=part, timeout=s["timeout_minutes"] * 60)
+            rc, _, err = runner(dbb_dump_args(s), stdout_path=part, timeout=s["timeout_minutes"] * 60)
         except FileNotFoundError:
             res["problem"] = "docker 프로그램을 찾지 못함 — 설정 docker 에 전체 경로를 넣어 보세요"
             return res
@@ -3036,8 +3050,7 @@ def db_backup_once(raw=None, runner=_dbb_run, now=None, disk_free=None):
             else:
                 res["notes"].append(detail)
         else:
-            res["offsite"] = "none"
-            res["notes"].append("서버 밖 사본 폴더(offsite_dir)가 설정되지 않음 — 이 서버에만 있음")
+            res["offsite"] = "none"                   # 경고 메일은 안 보냄(매일 같은 경고는 무시하게 됨) — 신호등에만 계속 표시
         res["removed"] += len(rotate_dumps(folder, s["database"], s["keep"], s["keep_monthly"]))
         res["status"] = "warn" if res["notes"] else "ok"
         return res
@@ -3091,6 +3104,8 @@ def dbb_problem(s, status, now):
             return f"DB 백업이 {int(hours)}시간째 성공 못 함(마지막 성공 {ok['at'][5:16].replace('T', ' ')})"
     if last.get("status") == "fail":
         return "최근 DB 백업 실패: " + _clip(last.get("problem", ""), 100)
+    if not s.get("offsite_dir"):
+        return "DB 백업이 이 서버에만 있음(서버 밖 사본 장소 미설정 — 랜섬웨어 대비 부족)"
     return ""
 
 

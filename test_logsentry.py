@@ -2176,6 +2176,16 @@ class TestDbBackup(unittest.TestCase):
         self.assertIn("-w", dump_cmd)                     # 비밀번호를 묻지 말고 실패
         self.assertNotIn("-t", dump_cmd)                  # 터미널 모드는 바이너리를 깨뜨린다
 
+    def test_exclude_secret_table_data(self):
+        s, errs = logsentry.dbb_settings(dict(self.cfg, exclude_table_data=["public.sys_ai_provider_settings"]))
+        self.assertEqual(errs, [])
+        args = logsentry.dbb_dump_args(s)
+        self.assertIn("--exclude-table-data=public.sys_ai_provider_settings", args)   # 키가 든 표는 내용만 뺌
+        self.assertNotIn("--no-owner", args)               # -Fc 에선 효과 없음 → 복원할 때 붙인다
+        for bad in (["a;b"], ["x y"], "public.t", ["--all"], ["a.b.c"]):
+            _, errs = logsentry.dbb_settings(dict(self.cfg, exclude_table_data=bad))
+            self.assertTrue(any("exclude_table_data" in e for e in errs), bad)
+
     def test_bad_names_are_refused_before_running(self):
         for bad in ("mes;del", "a b", "", "-rm", "$(x)"):
             r = self.run_once(datetime(2026, 12, 21, 3, 0), container=bad)
@@ -2235,7 +2245,10 @@ class TestDbBackup(unittest.TestCase):
 
     def test_offsite_missing_or_unwritable_is_warning(self):
         r = self.run_once(datetime(2026, 12, 21, 2, 30), offsite_dir="")
-        self.assertEqual((r["status"], r["offsite"]), ("warn", "none"))
+        self.assertEqual((r["status"], r["offsite"]), ("ok", "none"))     # 미설정은 매일 경고 메일 대신
+        s, _ = logsentry.dbb_settings(dict(self.cfg, enabled=True, offsite_dir=""))
+        st = logsentry.load_dbb_status(self.dir)
+        self.assertIn("이 서버에만", logsentry.dbb_problem(s, st, datetime(2026, 12, 21, 3, 0)))  # 신호등엔 계속
         blocker = os.path.join(self.tmp, "not-a-folder")
         self.put(blocker, b"x")                      # 폴더 자리에 파일 → 쓰기 실패(NAS 끊김 흉내)
         r = self.run_once(datetime(2026, 12, 21, 4, 30), offsite_dir=os.path.join(blocker, "sub"))
