@@ -3677,6 +3677,13 @@ AT_CONTAINER_EXTS = frozenset(("iso", "img", "vhd", "vhdx", "cab", "dmg"))
 AT_DOC_EXTS = frozenset((
     "pdf", "hwp", "hwpx", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv",
     "jpg", "jpeg", "png", "gif", "zip", "rtf"))
+# 매크로(숨은 명령)를 품을 수 있는 오피스 형식 — 메일 감염 1순위. '콘텐츠 사용'을 누르면 실행
+AT_MACRO_EXTS = frozenset((
+    "docm", "dotm", "xlsm", "xltm", "xlam", "xlsb", "pptm", "potm", "ppam", "sldm", "ppsm"))
+# 열면 브라우저·뷰어에서 스크립트가 도는 '문서' — HTML 스머글링 등
+AT_WEB_EXTS = frozenset(("html", "htm", "xhtml", "shtml", "svg", "mht", "mhtml", "xsl", "xslt"))
+# 안에 실행 파일·첨부를 숨겨 보내는 노트 형식
+AT_NOTE_EXTS = frozenset(("one", "onepkg"))
 # 확장자 → 진짜 파일 머리글(처음 몇 바이트). 겉(확장자)과 속(머리글)이 다르면 변장.
 AT_MAGIC = {
     "pdf": (b"%PDF",), "png": (b"\x89PNG",), "jpg": (b"\xff\xd8\xff",), "jpeg": (b"\xff\xd8\xff",),
@@ -3721,8 +3728,10 @@ def attach_settings(raw=None):
 
 
 def _at_exts(name):
-    """파일 이름 → 소문자 확장자 목록(앞부분부터). 'a.pdf.lnk' → ['pdf','lnk']."""
-    return [p for p in name.lower().split(".")[1:] if p]
+    """파일 이름 → 소문자 확장자 목록(앞부분부터). 'a.pdf.lnk' → ['pdf','lnk'].
+    윈도우는 이름 끝의 공백·점을 떼고 실행하므로('a.exe '→a.exe) 여기서도 떼어 같은 눈으로 본다."""
+    name = name.rstrip(" .")
+    return [p.strip() for p in name.lower().split(".")[1:] if p.strip()]
 
 
 def m2_inspect(path, read_bytes=True, max_bytes=20_000_000, zip_members=400):
@@ -3749,6 +3758,12 @@ def m2_inspect(path, read_bytes=True, max_bytes=20_000_000, zip_members=400):
         out.append(("alert", "exec_ext", f"문서가 아니라 실행·스크립트 파일(.{ext}) — {_clip(name, 60)}"))
     elif ext in AT_CONTAINER_EXTS:
         out.append(("watch", "container", f"통짜 그릇 파일(.{ext}) — 안을 숨겨 백신·인터넷 표식을 피할 수 있음 — {_clip(name, 60)}"))
+    elif ext in AT_MACRO_EXTS:
+        out.append(("watch", "macro", f"매크로를 품을 수 있는 문서(.{ext}) — '콘텐츠 사용'을 누르면 숨은 명령이 실행됨 — {_clip(name, 60)}"))
+    elif ext in AT_WEB_EXTS:
+        out.append(("watch", "web", f"열면 스크립트가 도는 웹 문서(.{ext}) — 첨부로 온 것은 HTML 스머글링일 수 있음 — {_clip(name, 60)}"))
+    elif ext in AT_NOTE_EXTS:
+        out.append(("watch", "note", f"노트 형식(.{ext}) — 안에 실행 파일을 숨겨 보내는 수법에 쓰임 — {_clip(name, 60)}"))
     # 5) 겉과 속 비교(머리글) + 6) 압축 속 들여다보기
     if read_bytes:
         try:
@@ -3777,9 +3792,15 @@ def _m2_zip(path, limit):
     out = []
     if any(i.flag_bits & 0x1 for i in infos):
         out.append(("watch", "zip_pw", f"비밀번호 걸린 압축 — 백신이 속을 못 봄(본문에 비번을 적어 보내는 수법) — {_clip(os.path.basename(path), 60)}"))
-    bad = [i.filename for i in infos if (_at_exts(os.path.basename(i.filename))[-1:] or [""])[0] in AT_EXEC_EXTS]
+    def _last(fn):
+        x = _at_exts(os.path.basename(fn))
+        return x[-1] if x else ""
+    bad = [i.filename for i in infos if _last(i.filename) in AT_EXEC_EXTS]
     if bad:
         out.append(("alert", "zip_exec", f"압축 속에 실행·스크립트 파일 {len(bad)}개 — 예: {_clip(os.path.basename(bad[0]), 50)}"))
+    mac = [i.filename for i in infos if _last(i.filename) in AT_MACRO_EXTS]
+    if mac:
+        out.append(("watch", "zip_macro", f"압축 속에 매크로 문서 {len(mac)}개 — 예: {_clip(os.path.basename(mac[0]), 50)}"))
     return out
 
 
@@ -3859,10 +3880,12 @@ PROC_PARENTS = frozenset((      # 첨부·문서·메일·브라우저·압축 �
     "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "hwp.exe", "hwpx.exe", "acrord32.exe",
     "chrome.exe", "msedge.exe", "firefox.exe", "whale.exe", "7zfm.exe", "winrar.exe", "bandizip.exe",
     "alzip.exe", "explorer.exe", "wscript.exe", "cscript.exe", "mshta.exe"))
-PROC_CHILDREN = frozenset((     # 공격이 즐겨 쓰는 쉘·스크립트·내려받기 도구
-    "powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe", "mshta.exe", "rundll32.exe",
-    "regsvr32.exe", "bitsadmin.exe", "certutil.exe", "curl.exe", "wmic.exe", "msbuild.exe",
-    "installutil.exe", "regasm.exe", "regsvcs.exe", "cmstp.exe", "msiexec.exe"))
+PROC_CHILDREN = frozenset((     # 공격이 즐겨 쓰는 쉘·스크립트·내려받기·지속성 도구(LOLBin 포함)
+    "powershell.exe", "powershell_ise.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe",
+    "mshta.exe", "rundll32.exe", "regsvr32.exe", "bitsadmin.exe", "certutil.exe", "curl.exe",
+    "wmic.exe", "msbuild.exe", "installutil.exe", "regasm.exe", "regsvcs.exe", "cmstp.exe",
+    "msiexec.exe", "msdt.exe", "schtasks.exe", "forfiles.exe", "pcalua.exe", "hh.exe",
+    "scriptrunner.exe", "odbcconf.exe", "mavinject.exe", "bash.exe", "wsl.exe", "sdbinst.exe"))
 PROC_DEFAULTS = {"enabled": False, "every_seconds": 60, "state_dir": ""}
 
 

@@ -2603,6 +2603,35 @@ class TestAttachWatch(unittest.TestCase):
         self.assertTrue(any("every_seconds" in e for e in errs))
         self.assertTrue(any("watch_dirs" in e for e in errs))
 
+    def test_macro_office_flagged(self):   # 레드팀: 매크로 오피스는 메일 감염 1순위
+        for name in ("급여.xlsm", "보고.docm", "발표.pptm"):
+            items = logsentry.m2_inspect(self.put(name, b"PK\x03\x04"))
+            self.assertIn("macro", self.kinds(items), name)
+
+    def test_web_and_note_flagged(self):   # 레드팀: HTML 스머글링 · OneNote
+        self.assertIn("web", self.kinds(logsentry.m2_inspect(self.put("안내.html", b"<html>"))))
+        self.assertIn("web", self.kinds(logsentry.m2_inspect(self.put("그림.svg", b"<svg>"))))
+        self.assertIn("note", self.kinds(logsentry.m2_inspect(self.put("메모.one", b"\xe4"))))
+
+    def test_trailing_space_extension_not_bypassed(self):   # 레드팀: 윈도우가 끝 공백을 떼고 실행
+        import zipfile
+        p = os.path.join(self.d, "첨부.zip")
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("견적서.exe ", b"MZ")      # 끝 공백으로 .exe 를 숨김
+        self.assertIn("zip_exec", self.kinds(logsentry.m2_inspect(p)))
+
+    def test_macro_member_in_zip(self):    # 레드팀: 압축 속 매크로 문서
+        import zipfile
+        p = os.path.join(self.d, "묶음.zip")
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("명세.DOCM", b"PK")
+        self.assertIn("zip_macro", self.kinds(logsentry.m2_inspect(p)))
+
+    def test_normal_office_not_flagged(self):   # 오탐 방지: 평범한 문서는 조용
+        for name, magic in (("문서.docx", b"PK\x03\x04"), ("표.xlsx", b"PK\x03\x04"),
+                            ("자료.csv", b"a,b\n"), ("사진.jpg", b"\xff\xd8\xff")):
+            self.assertEqual(logsentry.m2_inspect(self.put(name, magic)), [], name)
+
 
 class TestProcWatch(unittest.TestCase):
     """[M3] 프로세스 감시 — 문서·메일·브라우저가 PowerShell·cmd 를 자식으로 띄우면 경보(보안 로그 4688)."""
@@ -2640,6 +2669,20 @@ class TestProcWatch(unittest.TestCase):
         ev = logsentry.parse_def_events(self.ev(11, {
             "NewProcessName": "C:\\x\\notepad.exe", "ParentProcessName": "C:\\Windows\\explorer.exe"}))[0]
         self.assertEqual(logsentry.proc_describe(ev), ("", ""))
+
+    def test_lolbin_children_caught(self):   # 레드팀: Follina(msdt) · 지속성(schtasks) 등 LOLBin
+        for child in ("msdt.exe", "schtasks.exe", "forfiles.exe", "pcalua.exe", "wsl.exe"):
+            ev = logsentry.parse_def_events(self.ev(20, {
+                "NewProcessName": "C:\\s\\" + child,
+                "ParentProcessName": "C:\\o\\WINWORD.EXE"}))[0]
+            self.assertEqual(logsentry.proc_describe(ev)[0], "alert", child)
+
+    def test_benign_console_children_ignored(self):   # 오탐 방지: conhost · explorer 는 조용
+        for child in ("conhost.exe", "explorer.exe"):
+            ev = logsentry.parse_def_events(self.ev(21, {
+                "NewProcessName": "C:\\s\\" + child,
+                "ParentProcessName": "C:\\o\\WINWORD.EXE"}))[0]
+            self.assertEqual(logsentry.proc_describe(ev), ("", ""), child)
 
     def test_first_run_only_bookmarks(self):
         def run(args, timeout=30):
