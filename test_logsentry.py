@@ -2645,6 +2645,30 @@ class TestAttachWatch(unittest.TestCase):
                             ("자료.csv", b"a,b\n"), ("사진.jpg", b"\xff\xd8\xff")):
             self.assertEqual(logsentry.m2_inspect(self.put(name, magic)), [], name)
 
+    def test_opaque_archive_flagged(self):   # 레드팀: 암호 RAR·7z 는 안을 못 봐 백신을 통째로 피함
+        for name in ("청구서.rar", "백업.7z", "자료.tar.gz", "묶음.arj"):
+            self.assertIn("archive", self.kinds(logsentry.m2_inspect(self.put(name, b"Rar!"))), name)
+
+    def test_chm_and_office_addin_are_exec(self):   # 레드팀: chm 도움말·xll/wll 오피스 추가기능 = 코드 실행
+        for name in ("도움말.chm", "추가기능.xll", "매크로.wll"):
+            self.assertIn("exec_ext", self.kinds(logsentry.m2_inspect(self.put(name, b"ITSF"))), name)
+
+    def test_appx_msix_container_flagged(self):   # 레드팀: appx/msix 설치패키지
+        for name in ("설치.appx", "앱.msix", "꾸러미.appxbundle"):
+            self.assertIn("container", self.kinds(logsentry.m2_inspect(self.put(name, b"PK\x03\x04"))), name)
+
+    def test_nested_archive_in_zip_flagged(self):   # 레드팀: zip 속에 또 다른 압축을 숨겨 검사 회피
+        import zipfile
+        inner = os.path.join(self.d, "inner.zip")
+        with zipfile.ZipFile(inner, "w") as z:
+            z.writestr("payload.exe", b"MZ")
+        with open(inner, "rb") as f:
+            innerb = f.read()
+        p = os.path.join(self.d, "택배.zip")
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("inner.zip", innerb)
+        self.assertIn("zip_nested", self.kinds(logsentry.m2_inspect(p)))
+
 
 class TestProcWatch(unittest.TestCase):
     """[M3] 프로세스 감시 — 문서·메일·브라우저가 PowerShell·cmd 를 자식으로 띄우면 경보(보안 로그 4688)."""
@@ -2704,6 +2728,18 @@ class TestProcWatch(unittest.TestCase):
         ev = logsentry.parse_def_events(self.ev(31, {
             "NewProcessName": "C:\\W\\vssadmin.exe",
             "ParentProcessName": "C:\\W\\svchost.exe", "CommandLine": "vssadmin list shadows"}))[0]
+        self.assertEqual(logsentry.proc_describe(ev), ("", ""))
+
+    def test_onenote_spawns_shell(self):   # 레드팀: OneNote 첨부(TA577·Qakbot) → 쉘
+        ev = logsentry.parse_def_events(self.ev(40, {
+            "NewProcessName": "C:\\s\\powershell.exe",
+            "ParentProcessName": "C:\\o\\ONENOTE.EXE", "CommandLine": "powershell -enc AAA"}))[0]
+        self.assertEqual(logsentry.proc_describe(ev)[0], "alert")
+
+    def test_vss_list_silent_even_under_watched_parent(self):   # 오탐 방지: 감시부모라도 '조회'는 조용(삭제만 경보)
+        ev = logsentry.parse_def_events(self.ev(41, {
+            "NewProcessName": "C:\\W\\vssadmin.exe",
+            "ParentProcessName": "C:\\Windows\\explorer.exe", "CommandLine": "vssadmin list shadows"}))[0]
         self.assertEqual(logsentry.proc_describe(ev), ("", ""))
 
     def test_benign_console_children_ignored(self):   # 오탐 방지: conhost · explorer 는 조용

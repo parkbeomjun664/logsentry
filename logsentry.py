@@ -3679,9 +3679,15 @@ _AT_STATE = "infoguard-attach.json"
 AT_EXEC_EXTS = frozenset((
     "exe", "com", "scr", "pif", "bat", "cmd", "lnk", "js", "jse", "vbs", "vbe", "wsf", "wsh",
     "hta", "ps1", "psm1", "msi", "msp", "jar", "vb", "cpl", "reg", "scf", "inf", "application",
-    "gadget", "msc", "ws", "url"))
-# 통짜 이미지·가상디스크 — 인터넷 표식을 피해 안을 숨기는 그릇
-AT_CONTAINER_EXTS = frozenset(("iso", "img", "vhd", "vhdx", "cab", "dmg"))
+    "gadget", "msc", "ws", "url",
+    "chm", "xll", "wll"))   # chm=도움말인 척 실행 · xll/wll=오피스 추가기능 DLL(열면 코드 실행)
+# 통짜 이미지·가상디스크·설치패키지 — 인터넷 표식을 피해 안을 숨기는 그릇
+AT_CONTAINER_EXTS = frozenset(("iso", "img", "vhd", "vhdx", "cab", "dmg",
+                               "appx", "msix", "appxbundle", "msixbundle"))
+# 안을 들여다볼 수 없는 압축 — 암호 압축이면 백신·검사를 통째로 피한다(암호 RAR·7z 가 대표 배송법). zip 만 목록을 읽음
+AT_ARCHIVE_EXTS = frozenset((
+    "rar", "7z", "gz", "tgz", "bz2", "tbz", "tbz2", "xz", "txz", "tar",
+    "lzh", "lha", "ace", "arj", "z", "zipx"))
 # 미끼로 자주 쓰는 '안전해 보이는' 확장자 — 이중 확장자의 앞쪽
 AT_DOC_EXTS = frozenset((
     "pdf", "hwp", "hwpx", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv",
@@ -3773,6 +3779,8 @@ def m2_inspect(path, read_bytes=True, max_bytes=20_000_000, zip_members=400):
         out.append(("watch", "web", f"열면 스크립트가 도는 웹 문서(.{ext}) — 첨부로 온 것은 HTML 스머글링일 수 있음 — {_clip(name, 60)}"))
     elif ext in AT_NOTE_EXTS:
         out.append(("watch", "note", f"노트 형식(.{ext}) — 안에 실행 파일을 숨겨 보내는 수법에 쓰임 — {_clip(name, 60)}"))
+    elif ext in AT_ARCHIVE_EXTS:
+        out.append(("watch", "archive", f"압축 파일(.{ext}) — 안을 들여다볼 수 없음(암호 압축이면 백신·검사를 통째로 피함). 보낸 사람 확인 뒤 여세요 — {_clip(name, 60)}"))
     # 5) 겉과 속 비교(머리글) + 6) 압축 속 들여다보기
     if read_bytes:
         try:
@@ -3810,6 +3818,9 @@ def _m2_zip(path, limit):
     mac = [i.filename for i in infos if _last(i.filename) in AT_MACRO_EXTS]
     if mac:
         out.append(("watch", "zip_macro", f"압축 속에 매크로 문서 {len(mac)}개 — 예: {_clip(os.path.basename(mac[0]), 50)}"))
+    nested = [i.filename for i in infos if _last(i.filename) in (AT_ARCHIVE_EXTS | AT_CONTAINER_EXTS | {"zip"})]
+    if nested:
+        out.append(("watch", "zip_nested", f"압축 속에 또 다른 압축·그릇 {len(nested)}개 — 그 안은 더 못 봄(여기 숨겨 검사를 피할 수 있음) — 예: {_clip(os.path.basename(nested[0]), 50)}"))
     return out
 
 
@@ -3886,7 +3897,8 @@ class AttachWatch:
 _PROC_LOG = "Security"
 _PROC_STATE = "infoguard-proc.json"
 PROC_PARENTS = frozenset((      # 첨부·문서·메일·브라우저·압축 — 여기서 쉘이 나오면 수상
-    "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "hwp.exe", "hwpx.exe", "acrord32.exe",
+    "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "onenote.exe", "onenotem.exe",
+    "hwp.exe", "hwpx.exe", "acrord32.exe", "acrobat.exe", "thunderbird.exe",
     "chrome.exe", "msedge.exe", "firefox.exe", "whale.exe", "7zfm.exe", "winrar.exe", "bandizip.exe",
     "alzip.exe", "explorer.exe", "wscript.exe", "cscript.exe", "mshta.exe"))
 PROC_CHILDREN = frozenset((     # 공격이 즐겨 쓰는 쉘·스크립트·내려받기·지속성 도구(LOLBin 포함)
@@ -3895,7 +3907,9 @@ PROC_CHILDREN = frozenset((     # 공격이 즐겨 쓰는 쉘·스크립트·내
     "wmic.exe", "msbuild.exe", "installutil.exe", "regasm.exe", "regsvcs.exe", "cmstp.exe",
     "msiexec.exe", "msdt.exe", "schtasks.exe", "forfiles.exe", "pcalua.exe", "hh.exe",
     "scriptrunner.exe", "odbcconf.exe", "mavinject.exe", "bash.exe", "wsl.exe", "sdbinst.exe",
-    "vssadmin.exe", "wbadmin.exe", "bcdedit.exe", "wmic.exe", "cipher.exe"))
+    "wmic.exe"))
+# ※ vssadmin·wbadmin·bcdedit·cipher 는 '조회'처럼 멀쩡한 쓰임이 있어 여기(단순 실행 경보)서 뺐다.
+#    이들의 '삭제·끄기' 같은 위험한 명령은 아래 PROC_DESTROY 가 부모와 무관하게 명령줄로 잡는다(오탐 없이).
 # 복구 수단(섀도 복사본 · 백업 · 부팅복구)을 지우는 명령 — 랜섬웨어가 암호화 직전에 하는 전형 동작.
 # 부모가 무엇이든(자기 악성 프로그램이 직접 실행해도) 명령줄 낱말로 잡는다. 명령줄 기록(감사)이 켜져 있어야 함.
 PROC_DESTROY = {
