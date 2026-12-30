@@ -18,7 +18,7 @@
   "comment_defender": "[M1] Defender 경보 → 알림(메일 첨부 감염 대비). 설정 변경 없이 Defender 기록만 읽는다. 먼저 python logsentry.py --defender-recent 로 읽히는지 확인 후 enabled:true. 감사(ASR·폴더 보호 감사 모드) 기록은 watch_digest_hours 마다 한 번에 묶어 보냄.",
   "defender": {"enabled": false, "every_seconds": 60, "watch_digest_hours": 24, "state_dir": ""},
   "comment_ransom": "[R1~R3] 랜섬웨어 감시. watch_dirs = 지킬 업무 폴더(공유 폴더 등), backup_dirs = 백업 폴더. 먼저 python logsentry.py --ransom-check 로 미끼가 놓이고 폴더가 읽히는지 확인 후 enabled:true. 미끼 파일(!!!_infoguard_canary… · zzz_infoguard_canary…)은 지우지 말라고 직원에게 알려 둘 것.",
-  "ransom": {"enabled": false, "watch_dirs": [], "backup_dirs": [], "every_seconds": 60, "canary": true, "burst_files": 200, "cooldown_minutes": 10, "state_dir": ""},
+  "ransom": {"enabled": false, "watch_dirs": [], "backup_dirs": [], "every_seconds": 60, "canary": true, "burst_files": 200, "doc_change_threshold": 25, "cooldown_minutes": 10, "state_dir": ""},
   "comment_attach": "[M2] 메일 첨부 검문. watch_dirs = 다운로드·바탕화면 등 첨부가 떨어지는 폴더. 파일을 열지 않고 이름·머리글·압축 목록만 봐서 변장(이중 확장자·확장자 속임·실행 파일·비번 압축)을 가린다. python logsentry.py --attach-check <폴더> 로 먼저 시험.",
   "attach": {"enabled": false, "watch_dirs": [], "every_seconds": 15, "max_bytes": 20000000, "zip_members": 400, "cooldown_minutes": 60, "state_dir": ""},
   "comment_proc": "[M3] 프로세스 감시. 워드·엑셀·아웃룩·브라우저가 PowerShell·cmd 를 자식으로 띄우면 경보. 윈도우 보안 로그 4688(프로세스 만들기 감사)이 켜져 있어야 하며, 켜기는 서버/그룹정책 설정 — 대표님 승인 후. python logsentry.py --proc-recent 24 로 먼저 확인.",

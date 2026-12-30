@@ -3419,6 +3419,7 @@ RW_DEFAULTS = {
     "bad_ext_threshold": 3,    # 랜섬웨어 확장자 새 파일이 이만큼이면 🔴
     "rename_threshold": 5,     # '원래이름.새확장자' 로 바뀐 파일이 이만큼이면 🔴
     "note_threshold": 2,       # 몸값 안내문 같은 새 파일이 이만큼이면 🔴(폴더마다 하나씩 남기는 게 보통)
+    "doc_change_threshold": 25, # 기존 업무 문서가 한꺼번에 이만큼 바뀌거나 사라지면 🔴(제자리 암호화·조용한 개명 — 미끼를 건너뛰어도 걸림)
     "cooldown_minutes": 10,    # 같은 폴더 · 같은 종류 알림은 이 시간 안에 다시 안 보냄(퍼지는 중 알림 폭주 방지)
     "settle_minutes": 10,      # 백업 폴더에서 이 시간 안에 생긴 파일은 '아직 쓰는 중'으로 보고 바뀜을 안 셈
     "state_dir": "",           # 상태 파일 둘 폴더(비우면 이 프로그램 폴더)
@@ -3431,7 +3432,8 @@ def rw_settings(raw=None):
     s.update(raw if isinstance(raw, dict) else (_RANSOM or {}))
     errs = []
     for k, lo in (("every_seconds", 10), ("max_files", 100), ("burst_files", 1), ("bad_ext_threshold", 1),
-                  ("rename_threshold", 1), ("note_threshold", 1), ("cooldown_minutes", 0), ("settle_minutes", 0)):
+                  ("rename_threshold", 1), ("note_threshold", 1), ("doc_change_threshold", 1),
+                  ("cooldown_minutes", 0), ("settle_minutes", 0)):
         try:
             s[k] = max(lo, int(s[k]))
         except (TypeError, ValueError):
@@ -3517,6 +3519,13 @@ def rw_signals(diff, s, label=""):
     notes = [k for k in new if _rw_is_note(k)]
     if len(notes) >= s["note_threshold"]:
         out.append(("alert", "note", f"{label}몸값 안내문으로 보이는 새 파일 {len(notes)}개 — 예: {_clip(notes[0], 80)}"))
+    # 미끼를 건너뛰고 확장자도 안 바꾸는 영리한 공격 대비: 기존 '업무 문서'가 떼로 바뀌거나 사라지는 것 자체를 본다.
+    # 새로 들어온 파일(복사·내보내기)은 세지 않아 정상 대량 복사엔 안 울린다.
+    is_doc = lambda k: os.path.splitext(k)[1].lower() in RW_DOC_EXTS   # noqa: E731
+    destructive = [k for k in mod if is_doc(k)] + [k for k in rem if is_doc(k)]
+    if len(destructive) >= s["doc_change_threshold"]:
+        out.append(("alert", "doc_change",
+                    f"{label}기존 업무 문서 {len(destructive)}개가 한꺼번에 바뀌거나 사라짐(제자리 암호화·조용한 개명 의심) — 예: {_clip(destructive[0], 80)}"))
     total = len(new) + len(mod) + len(rem)
     if total >= s["burst_files"]:
         lvl = "alert" if out else "watch"
@@ -3885,7 +3894,17 @@ PROC_CHILDREN = frozenset((     # 공격이 즐겨 쓰는 쉘·스크립트·내
     "mshta.exe", "rundll32.exe", "regsvr32.exe", "bitsadmin.exe", "certutil.exe", "curl.exe",
     "wmic.exe", "msbuild.exe", "installutil.exe", "regasm.exe", "regsvcs.exe", "cmstp.exe",
     "msiexec.exe", "msdt.exe", "schtasks.exe", "forfiles.exe", "pcalua.exe", "hh.exe",
-    "scriptrunner.exe", "odbcconf.exe", "mavinject.exe", "bash.exe", "wsl.exe", "sdbinst.exe"))
+    "scriptrunner.exe", "odbcconf.exe", "mavinject.exe", "bash.exe", "wsl.exe", "sdbinst.exe",
+    "vssadmin.exe", "wbadmin.exe", "bcdedit.exe", "wmic.exe", "cipher.exe"))
+# 복구 수단(섀도 복사본 · 백업 · 부팅복구)을 지우는 명령 — 랜섬웨어가 암호화 직전에 하는 전형 동작.
+# 부모가 무엇이든(자기 악성 프로그램이 직접 실행해도) 명령줄 낱말로 잡는다. 명령줄 기록(감사)이 켜져 있어야 함.
+PROC_DESTROY = {
+    "vssadmin.exe": ("delete shadows", "delete shadowstorage", "resize shadowstorage"),
+    "wbadmin.exe": ("delete catalog", "delete systemstatebackup", "delete backup"),
+    "bcdedit.exe": ("recoveryenabled no", "bootstatuspolicy ignoreallfailures"),
+    "wmic.exe": ("shadowcopy delete",),
+    "cipher.exe": ("/w",),
+}
 PROC_DEFAULTS = {"enabled": False, "every_seconds": 60, "state_dir": ""}
 
 
@@ -3928,6 +3947,12 @@ def proc_describe(ev):
     d = ev.get("data") or {}
     child = os.path.basename((d.get("NewProcessName") or "")).lower()
     parent = os.path.basename((d.get("ParentProcessName") or d.get("ProcessName") or "")).lower()
+    cmd_l = (d.get("CommandLine") or "").lower()
+    if child in PROC_DESTROY and any(w in cmd_l for w in PROC_DESTROY[child]):
+        t = ev.get("at", "")[11:16]
+        who = (d.get("SubjectUserName") or "").strip()
+        line = f"{t} 복구 수단 삭제 시도(랜섬웨어 전형): {parent or '?'} → {child}" + (f" (사용자 {who})" if who and who.lower() != "-" else "")
+        return "alert", _clip(line + f" — {_clip((d.get('CommandLine') or '').strip(), 120)}", 300)
     if parent in PROC_PARENTS and child in PROC_CHILDREN:
         t = ev.get("at", "")[11:16]
         who = (d.get("SubjectUserName") or "").strip()

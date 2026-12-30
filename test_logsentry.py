@@ -2508,6 +2508,19 @@ class TestRansomWatch(unittest.TestCase):
         items, _ = w.tick()
         self.assertEqual(items, [])
 
+    def test_doc_change_inplace_and_rename(self):   # 레드팀: 미끼 건너뛴 제자리암호화·조용한 개명
+        s = dict(logsentry.RW_DEFAULTS)
+        inplace = {"new": [], "modified": [f"d{i}.xlsx" for i in range(30)], "removed": []}
+        self.assertIn("doc_change", [k for _l, k, _d in logsentry.rw_signals(inplace, s)])
+        renamed = {"new": [f"{i}.xyz" for i in range(30)], "modified": [],
+                   "removed": [f"d{i}.xlsx" for i in range(30)]}   # 완전 개명(랜덤 확장자)
+        self.assertIn("doc_change", [k for _l, k, _d in logsentry.rw_signals(renamed, s)])
+
+    def test_doc_change_ignores_new_copies(self):   # 오탐 방지: 새 파일 복사는 안 울림
+        s = dict(logsentry.RW_DEFAULTS)
+        copyin = {"new": [f"n{i}.pdf" for i in range(40)], "modified": [], "removed": []}
+        self.assertNotIn("doc_change", [k for _l, k, _d in logsentry.rw_signals(copyin, s)])
+
     def test_cooldown_and_missing_folder_problem(self):
         w = self.watch(canary=False, cooldown_minutes=10)
         w.tick()
@@ -2676,6 +2689,22 @@ class TestProcWatch(unittest.TestCase):
                 "NewProcessName": "C:\\s\\" + child,
                 "ParentProcessName": "C:\\o\\WINWORD.EXE"}))[0]
             self.assertEqual(logsentry.proc_describe(ev)[0], "alert", child)
+
+    def test_recovery_destruction_commands(self):   # 레드팀: 섀도/백업 삭제는 부모 무관 탐지
+        for child, cmd in (("vssadmin.exe", "vssadmin delete shadows /all /quiet"),
+                           ("wbadmin.exe", "wbadmin delete catalog -quiet"),
+                           ("bcdedit.exe", "bcdedit /set recoveryenabled no"),
+                           ("cipher.exe", "cipher /w:C:")):
+            ev = logsentry.parse_def_events(self.ev(30, {
+                "NewProcessName": "C:\\W\\" + child,
+                "ParentProcessName": "C:\\mal\\ransom.exe", "CommandLine": cmd}))[0]
+            self.assertEqual(logsentry.proc_describe(ev)[0], "alert", cmd)
+
+    def test_benign_vss_list_ignored(self):   # 오탐 방지: 섀도 '조회'는 조용
+        ev = logsentry.parse_def_events(self.ev(31, {
+            "NewProcessName": "C:\\W\\vssadmin.exe",
+            "ParentProcessName": "C:\\W\\svchost.exe", "CommandLine": "vssadmin list shadows"}))[0]
+        self.assertEqual(logsentry.proc_describe(ev), ("", ""))
 
     def test_benign_console_children_ignored(self):   # 오탐 방지: conhost · explorer 는 조용
         for child in ("conhost.exe", "explorer.exe"):
