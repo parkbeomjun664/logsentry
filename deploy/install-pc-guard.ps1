@@ -1,4 +1,4 @@
-# ────────────────────────────────────────────────────────────────────────────
+﻿# ────────────────────────────────────────────────────────────────────────────
 #  InfoGuard 직원 PC 설치 스크립트  (Windows PowerShell 5.1)
 #
 #  하는 일(한 번만 실행):
@@ -112,7 +112,7 @@ $cmdPath = Join-Path $Dir 'run-pc-guard.cmd'
 $cmdBody = @"
 @echo off
 cd /d "%~dp0"
-"$py" -X utf8 logsentry.py --pc-guard --config infoguard-pc.json >> infoguard-alerts.log 2>&1
+"$py" -X utf8 -u logsentry.py --pc-guard --config infoguard-pc.json >> infoguard-alerts.log 2>&1
 "@
 Write-Utf8NoBom $cmdPath $cmdBody   # cmd 는 ASCII 범위지만 BOM 없이 써야 첫 줄이 깨지지 않음
 
@@ -121,19 +121,26 @@ $vbsPath = Join-Path $Dir 'run-hidden.vbs'
 $vbsBody = 'CreateObject("Wscript.Shell").Run """' + $cmdPath + '""", 0, False'
 Write-Utf8NoBom $vbsPath $vbsBody
 
-# 7) 로그온마다 자동 실행(예약 작업, 내 계정) ───────────────────────────────
-$taskName = 'InfoGuard-PCGuard'
-$action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument ('"{0}"' -f $vbsPath)
-$trigger = New-ScheduledTaskTrigger -AtLogOn
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
-Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
-Write-Host "[*] 예약 작업 '$taskName' 등록(로그온마다 자동 시작)"
+# 7) 로그온마다 자동 실행 — 시작프로그램 바로가기(관리자 권한 불필요, 잠긴 PC 에서도 됨)
+$Startup = [Environment]::GetFolderPath('Startup')
+$lnkPath = Join-Path $Startup 'InfoGuard.lnk'
+$ws = New-Object -ComObject WScript.Shell
+$sc = $ws.CreateShortcut($lnkPath)
+$sc.TargetPath = 'wscript.exe'
+$sc.Arguments = '"' + $vbsPath + '"'
+$sc.WorkingDirectory = $Dir
+$sc.WindowStyle = 7
+$sc.Description = 'InfoGuard 백그라운드 지킴이'
+$sc.Save()
+# 옛 버전이 예약 작업을 썼다면 중복을 막기 위해 지움(있을 때만)
+Unregister-ScheduledTask -TaskName 'InfoGuard-PCGuard' -Confirm:$false -ErrorAction SilentlyContinue
+Write-Host "[*] 시작프로그램에 등록(로그온마다 자동 시작): $lnkPath"
 
 # 8) 설치 확인 ───────────────────────────────────────────────────────────────
 Write-Host ""
 Write-Host "[*] 설치 확인 — 첨부 검사 시험:" -ForegroundColor Cyan
 & $py -X utf8 (Join-Path $Dir 'logsentry.py') --attach-check $Inspect
-Start-ScheduledTask -TaskName $taskName   # 지금 바로 백그라운드 지킴이 시작(로그오프 안 해도 됨)
+Start-Process -FilePath 'wscript.exe' -ArgumentList ('"{0}"' -f $vbsPath) -WorkingDirectory $Dir   # 지금 바로 지킴이 시작(로그오프 안 해도 됨)
 
 Write-Host ""
 Write-Host "=== 설치 완료 ===" -ForegroundColor Green

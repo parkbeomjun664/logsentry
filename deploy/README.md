@@ -14,7 +14,7 @@
 ## 설치하면 생기는 것(그 PC의 '내 계정'에만)
 1. `%LOCALAPPDATA%\InfoGuard\` 에 `logsentry.py` + 설정 + 로그
 2. 바탕화면 **`첨부_검사함`** 폴더(+ `_먼저읽기.txt`) 와 **`첨부_검사하기`** 버튼
-3. 로그온마다 자동 시작하는 백그라운드 지킴이(예약 작업 `InfoGuard-PCGuard`)
+3. 로그온마다 자동 시작하는 백그라운드 지킴이(시작프로그램 바로가기 `InfoGuard.lnk`)
    - **M1** 백신(Defender) 경보 중계 · **M2** 첨부 검문(다운로드 + 검사함 폴더) · **M3** 프로세스 감시
 4. 알림 기록: `%LOCALAPPDATA%\InfoGuard\infoguard-alerts.log`
 

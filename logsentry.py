@@ -6402,6 +6402,12 @@ def main():
         pr_s2, pr_errs2 = proc_settings()     # [M3] 프로세스 감시도 같이
         pr_on2 = a.pc_guard and pr_s2.get("enabled") and not pr_errs2
         last_rw = last_at = last_pr = 0.0
+        # 루프는 켜진 기능 중 '가장 짧은 주기'로 돈다(안 그러면 Defender 주기 60초에 다른 감시가 묶임)
+        loop_sleep = min([s["every_seconds"]]
+                         + ([at_s2["every_seconds"]] if aw else [])
+                         + ([rw_s["every_seconds"]] if rw else [])
+                         + ([pr_s2["every_seconds"]] if pr_on2 else []))
+        last_pr_problem = last_def_problem = ""   # 같은 '문제'는 바뀔 때만 알려 로그 도배를 막는다
         while True:
             if rw and time.time() - last_rw >= rw_s["every_seconds"]:
                 last_rw = time.time()
@@ -6422,11 +6428,17 @@ def main():
                 p_alerts, p_st = proc_check_once(pr_s2)
                 for ln in p_alerts:
                     print("🔴 " + ln)
-                if proc_problem(p_st):
-                    print("⚠ " + proc_problem(p_st))
+                pp = proc_problem(p_st)
+                if pp != last_pr_problem:        # 같은 오류(예: 권한 없음) 반복 출력 안 함
+                    if pp:
+                        print("⚠ " + pp)
+                    last_pr_problem = pp
             alerts, digest, st = def_check_once(s)
-            if st.get("error"):
-                print("⚠ " + def_problem(st))
+            dp = def_problem(st) if st.get("error") else ""
+            if dp != last_def_problem:
+                if dp:
+                    print("⚠ " + dp)
+                last_def_problem = dp
             for ln in alerts:
                 print("🔴 " + ln)
             for ln in digest:
@@ -6435,7 +6447,7 @@ def main():
                 print(f"책갈피 {st.get('bookmark')} · 바로 알림 {len(alerts)}건 · 감사 모아둠 {len(st.get('pending_watch') or [])}건")
                 sys.exit(1 if st.get("error") else 0)
             try:
-                time.sleep(s["every_seconds"])
+                time.sleep(loop_sleep)
             except KeyboardInterrupt:
                 print("\nPC 지킴이 중지.")
                 return
