@@ -3919,6 +3919,14 @@ PROC_DESTROY = {
     "wmic.exe": ("shadowcopy delete",),
     "cipher.exe": ("/w",),
 }
+# 명령줄에 그대로 나타나는 '복구 수단 파괴' 자취 — 자식 프로그램이 무엇이든(powershell·pwsh·cmd·직접 실행) 잡는다.
+# 파일리스(powershell 가 네이티브 도구를 안 쓰고 WMI 로 섀도를 지움) 대비. 오탐을 막으려 '삭제'를 분명히 뜻하는 특정 낱말만.
+PROC_DESTROY_CMD = (
+    ("섀도 복사본 삭제", ("delete shadows", "delete shadowstorage", "resize shadowstorage", "shadowcopy delete")),
+    ("백업 삭제", ("delete catalog", "delete systemstatebackup", "delete backup")),
+    ("부팅 복구 끄기", ("recoveryenabled no", "bootstatuspolicy ignoreallfailures")),
+    ("USN 변경기록 삭제", ("usn deletejournal",)),
+)
 PROC_DEFAULTS = {"enabled": False, "every_seconds": 60, "state_dir": ""}
 
 
@@ -3956,16 +3964,32 @@ def proc_latest_id(runner=_def_run):
     return (evs[0]["rid"] if evs else 0), ""
 
 
+def _proc_destroy_hit(cmd_l):
+    """명령줄(소문자)에서 '복구 수단 파괴' 자취를 찾는다 → 설명 or ''. 자식 프로그램과 무관(파일리스까지).
+    섀도 삭제는 WMI(Win32_Shadowcopy)로도 하므로 '삭제·제거' 동사와 함께일 때만 본다('조회'는 조용)."""
+    for label, needles in PROC_DESTROY_CMD:
+        if any(n in cmd_l for n in needles):
+            return label
+    if "win32_shadowcopy" in cmd_l and any(v in cmd_l for v in ("delete", "remove", ".delete(")):
+        return "섀도 복사본 삭제(WMI·파일리스)"
+    return ""
+
+
 def proc_describe(ev):
     """4688 하나 → (등급, 한 줄). 수상한 부모→자식 조합이면 alert, 아니면 ('','')."""
     d = ev.get("data") or {}
     child = os.path.basename((d.get("NewProcessName") or "")).lower()
     parent = os.path.basename((d.get("ParentProcessName") or d.get("ProcessName") or "")).lower()
     cmd_l = (d.get("CommandLine") or "").lower()
-    if child in PROC_DESTROY and any(w in cmd_l for w in PROC_DESTROY[child]):
+    # (A) 명령줄 자취로 — 자식이 powershell·cmd 든 직접 실행이든 잡는다(파일리스 대비)
+    destroy = _proc_destroy_hit(cmd_l)
+    # (B) cipher /w 처럼 명령줄만으론 흔한 건 자식 exe 로 못박아 본다
+    if not destroy and child in PROC_DESTROY and any(w in cmd_l for w in PROC_DESTROY[child]):
+        destroy = "복구 수단 파괴 시도"
+    if destroy:
         t = ev.get("at", "")[11:16]
         who = (d.get("SubjectUserName") or "").strip()
-        line = f"{t} 복구 수단 삭제 시도(랜섬웨어 전형): {parent or '?'} → {child}" + (f" (사용자 {who})" if who and who.lower() != "-" else "")
+        line = f"{t} {destroy}(랜섬웨어 전형): {parent or '?'} → {child or '?'}" + (f" (사용자 {who})" if who and who.lower() != "-" else "")
         return "alert", _clip(line + f" — {_clip((d.get('CommandLine') or '').strip(), 120)}", 300)
     if parent in PROC_PARENTS and child in PROC_CHILDREN:
         t = ev.get("at", "")[11:16]

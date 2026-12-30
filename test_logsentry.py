@@ -2742,6 +2742,24 @@ class TestProcWatch(unittest.TestCase):
             "ParentProcessName": "C:\\Windows\\explorer.exe", "CommandLine": "vssadmin list shadows"}))[0]
         self.assertEqual(logsentry.proc_describe(ev), ("", ""))
 
+    def test_fileless_recovery_destruction(self):   # 레드팀: 네이티브 도구 없이 powershell·WMI·fsutil 로 복구 파괴
+        for cmd in ("powershell -c Get-WmiObject Win32_Shadowcopy | %{$_.Delete()}",
+                    "powershell vssadmin delete shadows /all /quiet",
+                    "pwsh -c Get-CimInstance Win32_ShadowCopy | Remove-CimInstance",
+                    "cmd /c wbadmin delete catalog -quiet",
+                    "fsutil usn deletejournal /d c:"):
+            ev = logsentry.parse_def_events(self.ev(50, {   # 감시 부모가 아니어도(svchost) 잡혀야 함
+                "NewProcessName": "C:\\s\\powershell.exe",
+                "ParentProcessName": "C:\\Windows\\System32\\svchost.exe", "CommandLine": cmd}))[0]
+            self.assertEqual(logsentry.proc_describe(ev)[0], "alert", cmd)
+
+    def test_benign_wmi_shadow_list_silent(self):   # 오탐 방지: WMI 로 '조회'만(삭제 동사 없음) 하면 조용
+        ev = logsentry.parse_def_events(self.ev(52, {
+            "NewProcessName": "C:\\s\\powershell.exe",
+            "ParentProcessName": "C:\\W\\svchost.exe",
+            "CommandLine": "powershell Get-WmiObject Win32_Shadowcopy | Format-Table"}))[0]
+        self.assertEqual(logsentry.proc_describe(ev), ("", ""))
+
     def test_benign_console_children_ignored(self):   # 오탐 방지: conhost · explorer 는 조용
         for child in ("conhost.exe", "explorer.exe"):
             ev = logsentry.parse_def_events(self.ev(21, {
