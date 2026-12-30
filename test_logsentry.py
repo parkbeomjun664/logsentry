@@ -2282,3 +2282,397 @@ class TestDbBackup(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestDefender(unittest.TestCase):
+    """[M1] Defender 경보 → 알림. 진짜 wevtutil 대신 가짜 실행기로 기록 모양을 고정한다."""
+    NS = "http://schemas.microsoft.com/win/2004/08/events/event"
+
+    def ev(self, rid, eid, data=None, t="2026-12-25T12:03:45.4067963Z"):
+        d = "".join(f"<Data Name='{k}'>{v}</Data>" for k, v in (data or {}).items())
+        return (f"<Event xmlns='{self.NS}'><System><EventID>{eid}</EventID>"
+                f"<TimeCreated SystemTime='{t}'/><EventRecordID>{rid}</EventRecordID>"
+                f"<Computer>PC-01</Computer></System><EventData>{d}</EventData></Event>")
+
+    def runner(self, latest="", query=""):
+        calls = []
+
+        def run(args, timeout=30):
+            calls.append(args)
+            q = next((x for x in args if x.startswith("/q:")), "")
+            return 0, (query if q else latest), ""
+        run.calls = calls
+        return run
+
+    def test_parse_and_describe_detection(self):
+        evs = logsentry.parse_def_events(self.ev(10, 1116, {
+            "Threat Name": "Virus:DOS/EICAR_Test_File", "Path": "file:_C:\\Users\\a\\견적서.pdf.com",
+            "Process Name": "C:\\Windows\\explorer.exe"}))
+        self.assertEqual((evs[0]["rid"], evs[0]["id"]), (10, 1116))
+        level, line = logsentry.def_describe(evs[0])
+        self.assertEqual(level, "alert")
+        self.assertIn("EICAR", line)
+        self.assertIn("C:\\Users\\a\\견적서.pdf.com", line)     # 'file:_' 앞머리 떼짐
+        self.assertIn("explorer.exe", line)
+
+    def test_asr_rule_named(self):
+        ev = logsentry.parse_def_events(self.ev(11, 1121, {
+            "ID": "BE9BA2D9-53EA-4CDC-84E5-9B1EEEE46550", "Process Name": "C:\\x\\OUTLOOK.EXE",
+            "Path": "C:\\x\\a.exe"}))[0]
+        self.assertIn("메일·웹메일의 실행 파일 차단", logsentry.def_describe(ev)[1])
+
+    def test_first_run_only_bookmarks(self):
+        r = self.runner(latest=self.ev(500, 1000))
+        alerts, digest, st = logsentry.def_poll({}, r)
+        self.assertEqual((alerts, digest, st["bookmark"]), ([], [], 500))   # 옛 기록은 안 쏟아냄
+
+    def test_new_alert_after_bookmark(self):
+        r = self.runner(query=self.ev(501, 1116, {"Threat Name": "Trojan:X"}) + self.ev(502, 1117, {
+            "Threat Name": "Trojan:X", "Action Name": "격리"}))
+        alerts, _, st = logsentry.def_poll({"bookmark": 500}, r)
+        self.assertEqual(len(alerts), 2)
+        self.assertIn("조치 격리", alerts[1])
+        self.assertEqual(st["bookmark"], 502)
+        self.assertIn("EventRecordID>500", next(x for x in r.calls[0] if x.startswith("/q:")))
+
+    def test_audit_goes_to_daily_digest(self):
+        r = self.runner(query=self.ev(601, 1122, {"ID": "x", "Process Name": "WINWORD.EXE"}))
+        now = datetime(2026, 12, 25, 9, 0)
+        alerts, digest, st = logsentry.def_poll({"bookmark": 600, "last_digest": "2026-12-25T08:00:00"}, r, now=now)
+        self.assertEqual((alerts, digest), ([], []))                 # 1시간밖에 안 지남 → 모아만 둠
+        self.assertEqual(len(st["pending_watch"]), 1)
+        r2 = self.runner(query="")
+        _, digest, st = logsentry.def_poll(st, r2, now=now + timedelta(hours=24))
+        self.assertEqual(len(digest), 1)
+        self.assertEqual(st["pending_watch"], [])
+        self.assertIn("🟠", logsentry.fmt_def_msg(digest, digest=True))
+
+    def test_realtime_off_then_on(self):
+        r = self.runner(query=self.ev(701, 5001))
+        alerts, _, st = logsentry.def_poll({"bookmark": 700}, r)
+        self.assertIn("실시간 보호가 꺼짐", alerts[0])
+        self.assertIn("꺼져 있음", logsentry.def_problem(st))        # 신호등에 계속
+        r2 = self.runner(query=self.ev(702, 5000))
+        alerts, _, st = logsentry.def_poll(st, r2)
+        self.assertTrue(alerts[0].startswith("🟢"))
+        self.assertEqual(logsentry.def_problem(st), "")
+
+    def test_read_error_shows_on_signal(self):
+        def bad(args, timeout=30):
+            return 5, "", "액세스가 거부되었습니다."
+        _, _, st = logsentry.def_poll({"bookmark": 1}, bad)
+        self.assertIn("못 읽음", logsentry.def_problem(st))
+        self.assertEqual(st["bookmark"], 1)                          # 실패하면 책갈피 그대로(다음에 다시)
+
+    def test_decode_cp949(self):
+        self.assertEqual(logsentry._def_decode("실시간".encode("cp949")), "실시간")
+
+    def test_check_once_sends_and_saves(self):
+        with tempfile.TemporaryDirectory() as d:
+            logsentry.save_def_state(d, {"bookmark": 800, "last_digest": "2026-12-25T08:00:00"})
+            sent = []
+            s, _ = logsentry.def_settings({"state_dir": d})
+            r = self.runner(query=self.ev(801, 1116, {"Threat Name": "Virus:DOS/EICAR_Test_File"}))
+            alerts, _, _ = logsentry.def_check_once(s, r, send=sent.append)
+            self.assertEqual(len(alerts), 1)
+            self.assertIn("PC 보안 경보 1건", sent[0])
+            self.assertIn("랜선을 뽑고", sent[0])
+            self.assertEqual(logsentry.load_def_state(d)["bookmark"], 801)
+
+
+class TestRansomWatch(unittest.TestCase):
+    """[R1~R3] 랜섬웨어 감시 — 임시 폴더에 진짜 파일을 만들고 지우며 '암호화되는 모양'을 흉내 낸다."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        self.work = os.path.join(self.root, "공유")
+        self.bk = os.path.join(self.root, "backups")
+        self.state = os.path.join(self.root, "state")
+        for d in (self.work, self.bk, self.state):
+            os.makedirs(d)
+        self.sent = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def put(self, folder, name, body=b"x"):
+        p = os.path.join(folder, name)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(body)
+        return p
+
+    def watch(self, **over):
+        raw = dict(enabled=True, watch_dirs=[self.work], backup_dirs=[self.bk], state_dir=self.state,
+                   cooldown_minutes=0)
+        raw.update(over)
+        s, errs = logsentry.rw_settings(raw)
+        self.assertEqual(errs, [])
+        return logsentry.RansomWatch(s, send=self.sent.append)
+
+    def test_settings_need_folders(self):
+        _s, errs = logsentry.rw_settings({"enabled": True})
+        self.assertTrue(any("비어 있음" in e for e in errs))
+        _s, errs = logsentry.rw_settings({"enabled": True, "watch_dirs": "C:/x", "every_seconds": "빨리"})
+        self.assertTrue(any("every_seconds" in e for e in errs))
+
+    def test_first_tick_plants_canaries_and_stays_quiet(self):
+        self.put(self.work, "보고서.xlsx")
+        w = self.watch()
+        items, prob = w.tick()
+        self.assertEqual((items, prob, self.sent), ([], "", []))
+        for d in (self.work, self.bk):
+            for n in logsentry.RW_CANARY_NAMES:
+                self.assertTrue(os.path.exists(os.path.join(d, n)))
+        self.assertEqual(sorted(logsentry.RW_CANARY_NAMES)[0], logsentry.RW_CANARY_NAMES[0])  # 이름 순 맨 앞
+
+    def test_canary_changed_or_deleted_alerts(self):
+        w = self.watch()
+        w.tick()
+        self.put(self.work, logsentry.RW_CANARY_NAMES[0], b"ENCRYPTED!!")
+        os.remove(os.path.join(self.bk, logsentry.RW_CANARY_NAMES[1]))
+        items, _ = w.tick()
+        kinds = [k for _lv, k, _ln in items]
+        self.assertEqual(kinds.count("canary"), 2)
+        self.assertIn("랜섬웨어 의심", self.sent[0])
+        self.assertIn("랜선을 뽑기", self.sent[0])
+        items, _ = w.tick()          # 다시 심었으니 그대로면 조용
+        self.assertEqual(items, [])
+
+    def test_encrypt_pattern_appended_ext_and_notes(self):
+        for i in range(6):
+            self.put(self.work, f"부서{i}/견적서{i}.xlsx")
+        w = self.watch(canary=False)
+        w.tick()
+        for i in range(6):           # 암호화: 원본 지우고 '원래이름.xlsx.k3y9' 생성 + 폴더마다 안내문
+            os.remove(os.path.join(self.work, f"부서{i}/견적서{i}.xlsx"))
+            self.put(self.work, f"부서{i}/견적서{i}.xlsx.k3y9", b"\x00" * 9)
+            self.put(self.work, f"부서{i}/HOW_TO_DECRYPT.txt")
+        items, _ = w.tick()
+        kinds = {k for _lv, k, _ln in items}
+        self.assertEqual(kinds, {"rename", "note"})
+        self.assertTrue(all(lv == "alert" for lv, _k, _ln in items))
+
+    def test_known_bad_extension(self):
+        w = self.watch(canary=False)
+        w.tick()
+        for i in range(3):
+            self.put(self.work, f"a{i}.docx.locked")
+        items, _ = w.tick()
+        self.assertEqual([k for _lv, k, _ln in items], ["bad_ext"])
+
+    def test_bulk_copy_alone_is_orange_not_red(self):
+        w = self.watch(canary=False, burst_files=20)
+        w.tick()
+        for i in range(25):          # 평범한 대량 복사(정상 확장자, 안내문 없음)
+            self.put(self.work, f"사진/IMG_{i:04}.jpg")
+        items, _ = w.tick()
+        self.assertEqual([(lv, k) for lv, k, _ln in items], [("watch", "burst")])
+        self.assertIn("🟠", self.sent[0])
+
+    def test_normal_edits_are_quiet(self):
+        p = self.put(self.work, "회의록.docx", b"v1")
+        w = self.watch(canary=False)
+        w.tick()
+        self.put(self.work, "회의록.docx", b"v2-longer")
+        self.put(self.work, "~$회의록.docx")          # Office 임시 파일은 안 셈
+        self.put(self.work, "readme.md")               # 안내문 확장자가 아니면 안내문 아님
+        os.utime(p, None)
+        items, _ = w.tick()
+        self.assertEqual(items, [])
+
+    def test_backup_guard_human_backup_deleted_and_modified(self):
+        old = time.time() - 3600
+        h = self.put(self.bk, "mesdb-before-deploy.dump", b"PGDMP" + b"1" * 50)
+        a1 = self.put(self.bk, "infoguard-mesdb-20261201-0230.dump", b"PGDMP" + b"2" * 50)
+        a2 = self.put(self.bk, "infoguard-mesdb-20261202-0230.dump", b"PGDMP" + b"3" * 50)
+        for p in (h, a1, a2):
+            os.utime(p, (old, old))
+        w = self.watch(canary=False, watch_dirs=[])
+        w.tick()
+        os.remove(a1)                # 자동 백업 1개 정리 = 정상
+        items, _ = w.tick()
+        self.assertEqual(items, [])
+        os.remove(h)                 # 사람이 만든 백업 삭제 = 신호
+        self.put(self.bk, "infoguard-mesdb-20261202-0230.dump", b"garbage")   # 오래된 백업 내용 바뀜
+        items, _ = w.tick()
+        self.assertEqual(sorted(k for _lv, k, _ln in items), ["bk_del", "bk_mod"])
+
+    def test_backup_new_file_still_writing_is_not_modified(self):
+        w = self.watch(canary=False, watch_dirs=[])
+        w.tick()
+        self.put(self.bk, "infoguard-mesdb-20261230-0230.dump", b"PGDMP")
+        w.tick()
+        self.put(self.bk, "infoguard-mesdb-20261230-0230.dump", b"PGDMP" + b"9" * 500)   # 막 쓰는 중 커짐
+        items, _ = w.tick()
+        self.assertEqual(items, [])
+
+    def test_cooldown_and_missing_folder_problem(self):
+        w = self.watch(canary=False, cooldown_minutes=10)
+        w.tick()
+        for i in range(3):
+            self.put(self.work, f"b{i}.txt.lockbit")
+        t = datetime.now()
+        first, _ = w.tick(now=t)
+        for i in range(3, 6):
+            self.put(self.work, f"b{i}.txt.lockbit")
+        second, _ = w.tick(now=t + timedelta(minutes=2))
+        self.assertEqual((len(first), len(second), len(self.sent)), (1, 0, 1))
+        s, _e = logsentry.rw_settings(dict(enabled=True, watch_dirs=[os.path.join(self.root, "없는폴더")],
+                                            state_dir=self.state))
+        _items, prob = logsentry.RansomWatch(s, send=self.sent.append).tick()
+        self.assertIn("폴더가 없음", prob)
+
+
+class TestAttachWatch(unittest.TestCase):
+    """[M2] 첨부 검문 — 파일을 '열지 않고' 이름·머리글·압축 속만 보고 변장을 가린다."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.state = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.d, True)
+        self.addCleanup(__import__("shutil").rmtree, self.state, True)
+        self.sent = []
+
+    def put(self, name, data=b"hello"):
+        p = os.path.join(self.d, name)
+        with open(p, "wb") as f:
+            f.write(data)
+        return p
+
+    def kinds(self, items):
+        return {k for _lv, k, _d in items}
+
+    def test_double_extension_exec(self):
+        items = logsentry.m2_inspect(self.put("견적서_2026.pdf.exe", b"MZ\x90\x00"))
+        self.assertIn("double_ext", self.kinds(items))
+        self.assertTrue(any(lv == "alert" for lv, _k, _d in items))
+
+    def test_mz_body_in_disguised_name(self):
+        items = logsentry.m2_inspect(self.put("사진.png", b"MZ\x90\x00rest"))
+        self.assertIn("mz", self.kinds(items))
+
+    def test_magic_mismatch_is_watch(self):
+        items = logsentry.m2_inspect(self.put("보고서.pdf", b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual([lv for lv, _k, _d in items], ["watch"])
+        self.assertIn("magic", self.kinds(items))
+
+    def test_clean_pdf_passes(self):
+        self.assertEqual(logsentry.m2_inspect(self.put("정상.pdf", b"%PDF-1.5\n")), [])
+
+    def test_rlo_hidden_char(self):
+        items = logsentry.m2_inspect(self.put("fdp\u202e.exe", b"x"))
+        self.assertIn("rlo", self.kinds(items))
+
+    def test_zip_with_exec_member(self):
+        import zipfile
+        p = os.path.join(self.d, "자료.zip")
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("안내.pdf", b"%PDF")
+            z.writestr("실행해주세요.exe", b"MZ")
+        items = logsentry.m2_inspect(p)
+        self.assertIn("zip_exec", self.kinds(items))
+
+    def test_watch_first_tick_baseline_then_new_file(self):
+        s, errs = logsentry.attach_settings(dict(enabled=True, watch_dirs=[self.d], state_dir=self.state))
+        self.assertEqual(errs, [])
+        self.put("원래있던.pdf", b"%PDF")
+        w = logsentry.AttachWatch(s, send=self.sent.append)
+        first, _ = w.tick()                          # 첫 회: 기준만, 조용
+        self.assertEqual((first, self.sent), ([], []))
+        self.put("견적서.pdf.exe", b"MZ")
+        fresh, _ = w.tick()
+        self.assertTrue(fresh and self.sent)
+        self.assertIn("열지 마세요", self.sent[0])
+
+    def test_cooldown_suppresses_repeat(self):
+        s, _ = logsentry.attach_settings(dict(enabled=True, watch_dirs=[self.d],
+                                              state_dir=self.state, cooldown_minutes=60))
+        w = logsentry.AttachWatch(s, send=self.sent.append)
+        w.tick()
+        self.put("나쁜.pdf.exe", b"MZ")
+        t = datetime(2026, 12, 30, 10, 0)
+        first, _ = w.tick(now=t)
+        # 같은 파일 그대로 — seen 에 들어가 두 번째 tick 에선 '새 파일' 아님
+        second, _ = w.tick(now=t + timedelta(minutes=1))
+        self.assertEqual((len(first), len(second)), (1, 0))
+
+    def test_settings_reject_bad(self):
+        _s, errs = logsentry.attach_settings(dict(enabled=True, watch_dirs=[], every_seconds="x"))
+        self.assertTrue(any("every_seconds" in e for e in errs))
+        self.assertTrue(any("watch_dirs" in e for e in errs))
+
+
+class TestProcWatch(unittest.TestCase):
+    """[M3] 프로세스 감시 — 문서·메일·브라우저가 PowerShell·cmd 를 자식으로 띄우면 경보(보안 로그 4688)."""
+    NS = "http://schemas.microsoft.com/win/2004/08/events/event"
+
+    def ev(self, rid, data, t="2026-12-30T10:03:45.0Z"):
+        d = "".join(f"<Data Name='{k}'>{v}</Data>" for k, v in data.items())
+        return (f"<Event xmlns='{self.NS}'><System><EventID>4688</EventID>"
+                f"<TimeCreated SystemTime='{t}'/><EventRecordID>{rid}</EventRecordID>"
+                f"<Computer>PC-01</Computer></System><EventData>{d}</EventData></Event>")
+
+    def runner(self, latest="", query=""):
+        calls = []
+
+        def run(args, timeout=30):
+            calls.append(args)
+            q = next((x for x in args if x.startswith("/q:")), "")
+            cond = q
+            return 0, (latest if "/c:1" in " ".join(args) and query == "" else (query if "EventRecordID>" in cond or query else latest)), ""
+        run.calls = calls
+        return run
+
+    def test_describe_doc_spawns_shell(self):
+        ev = logsentry.parse_def_events(self.ev(10, {
+            "NewProcessName": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            "ParentProcessName": "C:\\Program Files\\Microsoft Office\\WINWORD.EXE",
+            "SubjectUserName": "hong", "CommandLine": "powershell -enc ZQBj"}))[0]
+        lv, line = logsentry.proc_describe(ev)
+        self.assertEqual(lv, "alert")
+        self.assertIn("winword.exe", line)
+        self.assertIn("powershell.exe", line)
+        self.assertIn("hong", line)
+
+    def test_describe_normal_pair_silent(self):
+        ev = logsentry.parse_def_events(self.ev(11, {
+            "NewProcessName": "C:\\x\\notepad.exe", "ParentProcessName": "C:\\Windows\\explorer.exe"}))[0]
+        self.assertEqual(logsentry.proc_describe(ev), ("", ""))
+
+    def test_first_run_only_bookmarks(self):
+        def run(args, timeout=30):
+            return 0, self.ev(500, {"NewProcessName": "x", "ParentProcessName": "y"}), ""
+        alerts, st = logsentry.proc_poll({}, run)
+        self.assertEqual((alerts, st["bookmark"]), ([], 500))
+
+    def test_alert_after_bookmark(self):
+        def run(args, timeout=30):
+            return 0, self.ev(501, {
+                "NewProcessName": "C:\\s\\cmd.exe", "ParentProcessName": "C:\\o\\OUTLOOK.EXE"}), ""
+        alerts, st = logsentry.proc_poll({"bookmark": 500}, run)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("outlook.exe", alerts[0])
+        self.assertEqual(st["bookmark"], 501)
+
+    def test_read_error_reported(self):
+        def bad(args, timeout=30):
+            return 5, "", "액세스가 거부되었습니다."
+        _alerts, st = logsentry.proc_poll({"bookmark": 1}, bad)
+        self.assertIn("못 읽음", logsentry.proc_problem(st))
+        self.assertEqual(st["bookmark"], 1)
+
+    def test_check_once_sends_and_saves(self):
+        with tempfile.TemporaryDirectory() as d:
+            logsentry.save_proc_state(d, {"bookmark": 800})
+            sent = []
+            s, _ = logsentry.proc_settings({"state_dir": d})
+
+            def run(args, timeout=30):
+                return 0, self.ev(801, {
+                    "NewProcessName": "C:\\s\\mshta.exe", "ParentProcessName": "C:\\x\\EXCEL.EXE"}), ""
+            alerts, _st = logsentry.proc_check_once(s, run, send=sent.append)
+            self.assertEqual(len(alerts), 1)
+            self.assertIn("수상한 프로그램 실행", sent[0])
+            self.assertEqual(logsentry.load_proc_state(d)["bookmark"], 801)

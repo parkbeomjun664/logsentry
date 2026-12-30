@@ -7,3 +7,7 @@ demo_live.log
 demo_feed.py
 *.db
 evidence_*.txt
+infoguard-defender.json
+infoguard-ransom.json
+infoguard-attach.json
+infoguard-proc.json

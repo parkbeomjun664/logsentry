@@ -122,7 +122,7 @@ def load_config(path):
     코드를 고치지 않고 회사마다 탐침 경로·도구 지문·신뢰 IP·문턱을 바꾸게 한다.
     파일이 없거나 읽기 실패하면 조용히 기본값을 쓴다(도구가 멈추지 않게).
     """
-    global _TOOL_UA, _PROBE_PATHS, _AI_PROBE_PATHS, _HONEY_PATHS, _SKIP, _TRUSTED_IPS, _AUTH_STATUSES, _AUTH_PATHS, _SUSPICIOUS_HEADERS, _BRAND, _BRAND_LOGO, _IP_LOOKUP, _SECRET_PATHS, _NOTIFY, _HEALTH, _SHOW_INTERNAL, _BACKUP, _HEARTBEAT, _DB_BACKUP
+    global _TOOL_UA, _PROBE_PATHS, _AI_PROBE_PATHS, _HONEY_PATHS, _SKIP, _TRUSTED_IPS, _AUTH_STATUSES, _AUTH_PATHS, _SUSPICIOUS_HEADERS, _BRAND, _BRAND_LOGO, _IP_LOOKUP, _SECRET_PATHS, _NOTIFY, _HEALTH, _SHOW_INTERNAL, _BACKUP, _HEARTBEAT, _DB_BACKUP, _DEFENDER, _RANSOM, _ATTACH, _PROC
     thresholds = dict(DEFAULT_THRESHOLDS)
     thresholds["webhook"] = ""   # 알림 웹훅 주소(선택) — 설정 파일로 덮어씀
     if not path or not os.path.exists(path):
@@ -175,6 +175,14 @@ def load_config(path):
         _BACKUP = dict(cfg["backup"])
     if isinstance(cfg.get("db_backup"), dict):       # [R0] 업무 DB 매일 자동 백업
         _DB_BACKUP = dict(cfg["db_backup"])
+    if isinstance(cfg.get("defender"), dict):        # [M1] Defender 경보 → 알림(메일 첨부 감염 대비)
+        _DEFENDER = dict(cfg["defender"])
+    if isinstance(cfg.get("ransom"), dict):          # [R1~R3] 랜섬웨어 감시(미끼 파일 · 대량 변경 · 백업 지킴이)
+        _RANSOM = dict(cfg["ransom"])
+    if isinstance(cfg.get("attach"), dict):          # [M2] 첨부 검문소(변장 파일 — 열기 전 가려내기)
+        _ATTACH = dict(cfg["attach"])
+    if isinstance(cfg.get("proc"), dict):            # [M3] 프로세스 감시(문서·메일이 쉘을 띄움)
+        _PROC = dict(cfg["proc"])
     if isinstance(cfg.get("heartbeat"), str):        # 외부 생존 신호 — 주소만 적어도 됨
         _HEARTBEAT = {"url": cfg["heartbeat"]}
     elif isinstance(cfg.get("heartbeat"), dict):
@@ -3121,6 +3129,857 @@ def fmt_dbb_msg(res):
     return "\n".join(lines)
 
 
+# ── [M1] Defender 경보 → 알림 (메일 첨부 감염 대비) ──────────────────────────
+# 윈도우 Defender 가 이미 잡고 막은 일을 '사람이 바로 알게' 한다. 백신을 새로 만들지 않고 기록만 읽는다.
+# 대기업 EDR 의 '관제 알림'을 무료로 흉내 — 설정 변경 0, 일반 권한으로 동작.
+_DEFENDER = {}        # 설정 "defender": {...} — 아래 DEF_DEFAULTS 참고
+_DEF_LOG = "Microsoft-Windows-Windows Defender/Operational"
+_DEF_STATE = "infoguard-defender.json"   # 어디까지 읽었는지(책갈피)·켜짐/꺼짐 상태·감사 모아두기
+DEF_EVENTS = {        # 이벤트 번호 → (등급, 설명). alert = 바로 알림, watch = 모아서 하루 한 번, info = 상태만
+    1116: ("alert", "악성 프로그램 탐지"),
+    1117: ("alert", "악성 프로그램 조치"),
+    1118: ("alert", "조치 실패 — 아직 남아 있을 수 있음"),
+    1119: ("alert", "조치 중 심각한 오류"),
+    1015: ("alert", "수상한 행동 탐지"),
+    1121: ("alert", "ASR 규칙이 실행을 막음"),
+    1122: ("watch", "ASR 감사(차단 모드였다면 막았을 동작)"),
+    1123: ("alert", "폴더 보호가 파일 변경을 막음"),
+    1124: ("watch", "폴더 보호 감사(차단 모드였다면 막았을 변경)"),
+    3002: ("alert", "실시간 보호 기능 오류"),
+    5001: ("alert", "실시간 보호가 꺼짐"),
+    5010: ("alert", "악성 프로그램 검사가 꺼짐"),
+    5012: ("alert", "바이러스 검사가 꺼짐"),
+    5000: ("info", "실시간 보호가 켜짐"),
+}
+ASR_NAMES = {         # 자주 쓰는 ASR 규칙 GUID → 이름(메일 첨부 계열 우선). 모르는 GUID 는 그대로 보여준다
+    "be9ba2d9-53ea-4cdc-84e5-9b1eeee46550": "메일·웹메일의 실행 파일 차단",
+    "d4f940ab-401b-4efc-aadc-ad5f3c50688a": "Office 가 다른 프로그램 띄우기 차단",
+    "26190899-1602-49e8-8b27-eb1d0a1ce869": "Outlook 이 다른 프로그램 띄우기 차단",
+    "3b576869-a4ec-4529-8536-b80a7769e899": "Office 가 실행 파일 만들기 차단",
+    "d3e037e1-3eb8-44c8-a917-57927947596d": "스크립트가 받은 실행 파일 띄우기 차단",
+    "5beb7efe-fd9a-4556-801d-275e5ffc04cc": "숨겨진 스크립트 실행 차단",
+    "b2b3f03d-6a65-4f7b-a9c7-1c7ef74a9ba4": "USB 의 서명 없는 프로그램 차단",
+}
+DEF_DEFAULTS = {
+    "enabled": False,          # 상황판 모드에서 자동으로 읽을지
+    "every_seconds": 60,       # 몇 초마다 새 기록을 읽을지
+    "watch_digest_hours": 24,  # 감사(watch) 기록을 몇 시간마다 한 번에 묶어 보낼지 — 0 이면 안 보냄
+    "state_dir": "",           # 책갈피 파일 둘 폴더(비우면 이 프로그램 폴더)
+}
+
+
+def def_settings(raw=None):
+    """설정을 기본값과 합치고 검사 → (설정, 문제 목록)."""
+    s = dict(DEF_DEFAULTS)
+    s.update(raw if isinstance(raw, dict) else (_DEFENDER or {}))
+    errs = []
+    for k, lo in (("every_seconds", 10), ("watch_digest_hours", 0)):
+        try:
+            s[k] = max(lo, int(s[k]))
+        except (TypeError, ValueError):
+            errs.append(f"{k} 는 숫자여야 함")
+    s["state_dir"] = str(s.get("state_dir") or "").strip() or os.path.dirname(os.path.abspath(__file__))
+    return s, errs
+
+
+def _def_run(args, timeout=30):
+    """wevtutil 실행(셸 안 거침) → (종료코드, 글자, 오류글자). 윈도우가 아니면 -1."""
+    try:
+        r = subprocess.run(args, capture_output=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as e:
+        return -1, "", f"{type(e).__name__}: {e}"
+    return r.returncode, _def_decode(r.stdout), _def_decode(r.stderr)
+
+
+def _def_decode(b):
+    """wevtutil 출력은 콘솔 코드 페이지(한국어 윈도우 = cp949)로 나온다 → 차례로 시도, 끝내 안 되면 깨진 글자만 대체."""
+    for enc in ("utf-8", "oem", "cp949"):
+        try:
+            return b.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return b.decode("utf-8", errors="replace")
+
+
+def def_query(after_id=None, runner=_def_run, max_events=200, since_hours=None):
+    """Defender 기록 중 우리가 보는 번호만 읽는다 → (사건 목록[오래된 것 먼저], 오류글자).
+    after_id 가 있으면 그 책갈피 뒤만, since_hours 가 있으면 최근 N시간만."""
+    ids = " or ".join(f"EventID={i}" for i in sorted(DEF_EVENTS))
+    cond = f"({ids})"
+    if after_id is not None:
+        cond += f" and EventRecordID>{int(after_id)}"
+    if since_hours is not None:
+        cond += f" and TimeCreated[timediff(@SystemTime) <= {int(since_hours) * 3600000}]"
+    rc, out, err = runner(["wevtutil", "qe", _DEF_LOG, f"/q:*[System[{cond}]]", "/f:xml",
+                           "/rd:true", f"/c:{int(max_events)}"])
+    if rc != 0:
+        return [], (err or out or f"wevtutil 종료코드 {rc}").strip()[:300]
+    return sorted(parse_def_events(out), key=lambda e: e["rid"]), ""
+
+
+def def_latest_id(runner=_def_run):
+    """기록 전체에서 가장 최근 번호(첫 실행 때 책갈피로) — 기록이 비었으면 0."""
+    rc, out, err = runner(["wevtutil", "qe", _DEF_LOG, "/f:xml", "/rd:true", "/c:1"])
+    if rc != 0:
+        return None, (err or out or f"wevtutil 종료코드 {rc}").strip()[:300]
+    evs = parse_def_events(out)
+    return (evs[0]["rid"] if evs else 0), ""
+
+
+def parse_def_events(xml_text):
+    """wevtutil /f:xml 출력(사건이 뿌리 없이 이어 붙음) → [{rid, id, at, computer, data{이름: 값}}]."""
+    import xml.etree.ElementTree as ET
+    text = (xml_text or "").strip()
+    if not text:
+        return []
+    ns = "{http://schemas.microsoft.com/win/2004/08/events/event}"
+    try:
+        root = ET.fromstring("<Events>" + text + "</Events>")
+    except ET.ParseError:
+        return []
+    evs = []
+    for ev in root:
+        sysn = ev.find(f"{ns}System")
+        if sysn is None:
+            continue
+        try:
+            rid = int(sysn.findtext(f"{ns}EventRecordID") or 0)
+            eid = int(sysn.findtext(f"{ns}EventID") or 0)
+        except ValueError:
+            continue
+        tc = sysn.find(f"{ns}TimeCreated")
+        at = ""
+        if tc is not None and tc.get("SystemTime"):
+            try:   # 기록은 UTC → 이 PC 시각으로
+                at = (datetime.fromisoformat(tc.get("SystemTime")[:26].rstrip("Z") + "+00:00")
+                      .astimezone().strftime("%Y-%m-%d %H:%M:%S"))
+            except ValueError:
+                at = tc.get("SystemTime")[:19].replace("T", " ")
+        data = {}
+        ed = ev.find(f"{ns}EventData")
+        if ed is not None:
+            for d in ed.findall(f"{ns}Data"):
+                if d.get("Name"):
+                    data[d.get("Name")] = (d.text or "").strip()
+        evs.append({"rid": rid, "id": eid, "at": at,
+                    "computer": sysn.findtext(f"{ns}Computer") or "", "data": data})
+    return evs
+
+
+def _def_path(v):
+    """Defender 경로 표기 정리 — 'file:_C:\\…' 앞머리 떼고, 여러 개면 처음 두 개만."""
+    parts = [p.split("_", 1)[1] if re.match(r"^[a-z]+:_", p) else p for p in str(v or "").split(";") if p]
+    return ", ".join(parts[:2]) + (f" 외 {len(parts) - 2}개" if len(parts) > 2 else "")
+
+
+def def_describe(ev):
+    """사건 하나 → (등급, 한 줄). 사람이 '무엇이 · 어디서 · 무엇이 했는지'를 바로 읽게."""
+    level, label = DEF_EVENTS.get(ev["id"], ("watch", f"Defender 기록 {ev['id']}"))
+    d = ev.get("data") or {}
+    t = ev.get("at", "")[11:16]
+    proc = os.path.basename(d.get("Process Name", "") or "")
+    if ev["id"] in (1116, 1117, 1118, 1119, 1015):
+        bits = [d.get("Threat Name", "?"), _def_path(d.get("Path"))]
+        if proc and proc.lower() != "unknown":
+            bits.append(f"실행한 프로그램 {proc}")
+        if ev["id"] != 1116 and d.get("Action Name"):
+            bits.append(f"조치 {d['Action Name']}")
+        line = f"{label}: " + " · ".join(b for b in bits if b)
+    elif ev["id"] in (1121, 1122):
+        rule = ASR_NAMES.get(str(d.get("ID", "")).strip("{}").lower(), d.get("ID", "?"))
+        line = f"{label} — {rule}: {proc or '?'} → {_def_path(d.get('Path'))}"
+    elif ev["id"] in (1123, 1124):
+        line = f"{label}: {proc or '?'} → {_def_path(d.get('Path'))}"
+    else:
+        line = label
+    return level, _clip(f"{t} {line}".strip(), 300)
+
+
+def load_def_state(folder):
+    try:
+        with open(os.path.join(folder, _DEF_STATE), encoding="utf-8") as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_def_state(folder, st):
+    tmp = os.path.join(folder, _DEF_STATE + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, os.path.join(folder, _DEF_STATE))
+
+
+def def_poll(state, runner=_def_run, now=None, digest_hours=24):
+    """한 번 읽기 → (바로 보낼 줄들, 하루 묶음으로 보낼 줄들, 새 상태). 보내기는 부르는 쪽이 한다(시험하기 쉽게).
+    첫 실행은 책갈피만 꽂고 옛 기록은 알리지 않는다(켜자마자 과거 기록 수십 통이 쏟아지지 않게)."""
+    now = now or datetime.now()
+    st = dict(state or {})
+    st["last_poll"] = now.strftime("%Y-%m-%d %H:%M:%S")
+    if st.get("bookmark") is None:
+        rid, err = def_latest_id(runner)
+        st["error"] = err
+        if rid is not None:
+            st["bookmark"] = rid
+        return [], [], st
+    evs, err = def_query(st["bookmark"], runner)
+    st["error"] = err
+    alerts, pending = [], list(st.get("pending_watch") or [])
+    for ev in evs:
+        level, line = def_describe(ev)
+        if ev["id"] == 5001:
+            st["realtime_off"] = ev["at"]
+        elif ev["id"] == 5000:
+            if st.get("realtime_off"):
+                alerts.append("🟢 " + line)        # 꺼졌던 게 다시 켜졌다는 소식만
+            st["realtime_off"] = ""
+            continue
+        if level == "alert":
+            alerts.append(line)
+        elif level == "watch":
+            pending.append(line)
+        st["bookmark"] = max(st["bookmark"], ev["rid"])
+    if evs:
+        st["bookmark"] = max(st["bookmark"], evs[-1]["rid"])
+    digest = []
+    last = st.get("last_digest") or ""
+    due = digest_hours > 0 and pending and (
+        not last or now - datetime.fromisoformat(last) >= timedelta(hours=digest_hours))
+    if due:
+        digest, pending = pending, []
+        st["last_digest"] = now.strftime("%Y-%m-%dT%H:%M:%S")
+    elif not last:
+        st["last_digest"] = now.strftime("%Y-%m-%dT%H:%M:%S")   # 첫 묶음은 하루 뒤
+    st["pending_watch"] = pending[-200:]          # 감사 기록이 아무리 많아도 상태 파일이 커지지 않게
+    return alerts, digest, st
+
+
+def fmt_def_msg(lines, host="", digest=False):
+    """알림 문구 — 바로 알림은 🔴, 감사 묶음은 🟠."""
+    head = (f"🟠 PC 보안 감사 기록 {len(lines)}건(막지는 않았음 — 차단으로 바꿔도 되는지 판단용)" if digest
+            else f"🔴 PC 보안 경보 {len(lines)}건")
+    body = [f"· {ln}" for ln in lines[:15]] + ([f"· … {len(lines) - 15}건 더"] if len(lines) > 15 else [])
+    tail = ([] if digest else
+            ["", "모르는 첨부를 연 직후라면: 랜선을 뽑고(와이파이 끄기) 전원은 그대로 둔 채 바로 연락하세요."])
+    return "\n".join([f"[{_BRAND}] {head}" + (f" — {host}" if host else "")] + body + tail)
+
+
+def def_problem(st):
+    """신호등 '감시 이상' 줄 — 기록을 못 읽거나 실시간 보호가 꺼져 있으면."""
+    if st.get("realtime_off"):
+        return f"Defender 실시간 보호가 꺼져 있음({st['realtime_off'][5:16]}부터)"
+    if st.get("error"):
+        return "Defender 경보 기록을 못 읽음: " + _clip(st["error"], 100)
+    return ""
+
+
+def def_check_once(s, runner=_def_run, send=None):
+    """한 번 읽고 → 알림 → 상태 저장. 상황판 고리와 --defender-check 가 같이 쓴다. → (바로, 묶음, 상태)"""
+    send = send or (lambda text: send_notification(text) if notify_channels() else {})
+    st = load_def_state(s["state_dir"])
+    alerts, digest, st = def_poll(st, runner, digest_hours=s["watch_digest_hours"])
+    host = (st.get("host") or os.environ.get("COMPUTERNAME") or "").strip()
+    if alerts:
+        send(fmt_def_msg(alerts, host))
+    if digest:
+        send(fmt_def_msg(digest, host, digest=True))
+    save_def_state(s["state_dir"], st)
+    return alerts, digest, st
+
+
+# ── [R1~R3] 랜섬웨어 감시 — 미끼 파일 · 대량 변경 · 백업 지킴이 ─────────────────────
+# 랜섬웨어는 ① 폴더를 돌며 파일을 하나씩 암호화(확장자를 붙이거나 내용을 바꿈)하고 ② 폴더마다 몸값 안내문을 남기며
+# ③ 되살리지 못하게 백업부터 지운다. 백신이 모르는 새 변종이어도 '파일이 바뀌는 모양'은 같다 → 그 모양을 본다.
+# 설정 변경 0 · 일반 권한 · 파일 이름·크기·시각만 읽는다(내용은 우리가 둔 미끼만 읽음). 막지는 않고 알린다.
+_RANSOM = {}          # 설정 "ransom": {...} — 아래 RW_DEFAULTS 참고
+_ATTACH = {}
+_PROC = {}
+_RW_STATE = "infoguard-ransom.json"     # 미끼 지문 · 알림 쿨다운
+# 이름 순으로 맨 앞 · 맨 뒤 — 폴더를 이름 순으로 도는 랜섬웨어가 진짜 파일보다 먼저(또는 마지막에라도) 건드리게.
+# 확장자는 랜섬웨어가 가장 먼저 노리는 문서 종류로.
+RW_CANARY_NAMES = ("!!!_infoguard_canary_do_not_touch.docx", "zzz_infoguard_canary_do_not_touch.xlsx")
+RW_BAD_EXTS = frozenset((    # 알려진 랜섬웨어가 붙이는 확장자(흔한 정상 확장자 .lock · .enc · .aes 는 일부러 뺌)
+    ".locked", ".encrypted", ".crypt", ".crypted", ".cry", ".crypto", ".locky", ".wncry", ".wnry",
+    ".cerber", ".zepto", ".odin", ".ransom", ".lockbit", ".phobos", ".makop", ".djvu", ".ryk",
+    ".conti", ".hive", ".basta", ".akira", ".royal", ".babuk", ".stop"))
+RW_NOTE_EXTS = frozenset((".txt", ".html", ".htm", ".hta", ".rtf", ".url"))
+RW_NOTE_WORDS = ("decrypt", "recover", "ransom", "restore", "how_to", "howto", "read_me", "readme", "unlock",
+                 "복구", "복호")
+RW_DOC_EXTS = frozenset((".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".pdf", ".hwp", ".hwpx", ".txt",
+                         ".csv", ".jpg", ".jpeg", ".png", ".zip", ".dwg", ".sql", ".dump", ".bak", ".db"))
+RW_DEFAULTS = {
+    "enabled": False,          # 상황판 · PC 지킴이 모드에서 자동으로 볼지
+    "every_seconds": 60,       # 몇 초마다 폴더를 다시 볼지
+    "watch_dirs": [],          # 지킬 업무 폴더(공유 폴더 등) — 하위 폴더까지
+    "backup_dirs": [],         # 백업 폴더 — 여기 파일은 '한 번 쓰면 안 바뀜'으로 본다
+    "canary": True,            # 각 폴더 맨 위에 미끼 파일 두 개를 둘지
+    "max_files": 50000,        # 폴더 하나에서 볼 최대 파일 수(넘으면 일부만 보고 신호등에 표시)
+    "burst_files": 200,        # 한 번 볼 때 이만큼 넘게 바뀌면 🟠(대량 복사일 수도 있어 단독으론 주황)
+    "bad_ext_threshold": 3,    # 랜섬웨어 확장자 새 파일이 이만큼이면 🔴
+    "rename_threshold": 5,     # '원래이름.새확장자' 로 바뀐 파일이 이만큼이면 🔴
+    "note_threshold": 2,       # 몸값 안내문 같은 새 파일이 이만큼이면 🔴(폴더마다 하나씩 남기는 게 보통)
+    "cooldown_minutes": 10,    # 같은 폴더 · 같은 종류 알림은 이 시간 안에 다시 안 보냄(퍼지는 중 알림 폭주 방지)
+    "settle_minutes": 10,      # 백업 폴더에서 이 시간 안에 생긴 파일은 '아직 쓰는 중'으로 보고 바뀜을 안 셈
+    "state_dir": "",           # 상태 파일 둘 폴더(비우면 이 프로그램 폴더)
+}
+
+
+def rw_settings(raw=None):
+    """설정을 기본값과 합치고 검사 → (설정, 문제 목록)."""
+    s = dict(RW_DEFAULTS)
+    s.update(raw if isinstance(raw, dict) else (_RANSOM or {}))
+    errs = []
+    for k, lo in (("every_seconds", 10), ("max_files", 100), ("burst_files", 1), ("bad_ext_threshold", 1),
+                  ("rename_threshold", 1), ("note_threshold", 1), ("cooldown_minutes", 0), ("settle_minutes", 0)):
+        try:
+            s[k] = max(lo, int(s[k]))
+        except (TypeError, ValueError):
+            errs.append(f"{k} 는 숫자여야 함")
+    for k in ("watch_dirs", "backup_dirs"):
+        v = s.get(k) or []
+        if isinstance(v, str):
+            v = [v]
+        if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() for x in v):
+            errs.append(f"{k} 는 폴더 경로 목록이어야 함")
+            v = []
+        s[k] = [os.path.abspath(x.strip()) for x in v]
+    if s.get("enabled") and not (s["watch_dirs"] or s["backup_dirs"]):
+        errs.append("watch_dirs · backup_dirs 가 둘 다 비어 있음")
+    s["canary"] = bool(s.get("canary", True))
+    s["state_dir"] = str(s.get("state_dir") or "").strip() or os.path.dirname(os.path.abspath(__file__))
+    return s, errs
+
+
+def rw_scan(folder, max_files=50000):
+    """폴더(하위 포함)의 파일 목록 → ({상대경로: (크기, 수정시각ns)}, 일부만 봤는지, 오류글자).
+    Office 임시 파일(~$…)과 .tmp 는 뺀다 — 문서를 열기만 해도 생겨서 소음이 된다."""
+    snap, err, stack = {}, "", [folder]
+    if not os.path.isdir(folder):
+        return {}, False, "폴더가 없음"
+    while stack:
+        d = stack.pop()
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                            continue
+                        if not e.is_file(follow_symlinks=False):
+                            continue
+                        n = e.name
+                        if n.startswith("~$") or n.lower().endswith(".tmp"):
+                            continue
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    snap[os.path.relpath(e.path, folder)] = (st.st_size, st.st_mtime_ns)
+                    if len(snap) >= max_files:
+                        return snap, True, ""
+        except OSError as ex:
+            if d == folder:
+                return {}, False, f"못 읽음({type(ex).__name__})"
+            err = err or f"일부 하위 폴더를 못 읽음({type(ex).__name__})"
+    return snap, False, err
+
+
+def rw_diff(old, new):
+    """두 목록 비교 → {'new': [...], 'modified': [...], 'removed': [...]}"""
+    return {"new": sorted(k for k in new if k not in old),
+            "modified": sorted(k for k in new if k in old and new[k] != old[k]),
+            "removed": sorted(k for k in old if k not in new)}
+
+
+def _rw_is_note(name):
+    base = os.path.basename(name).lower()
+    root, ext = os.path.splitext(base)
+    return ext in RW_NOTE_EXTS and any(w in root for w in RW_NOTE_WORDS)
+
+
+def rw_signals(diff, s, label=""):
+    """업무 폴더 변화 → [(등급, 종류, 설명)]. 미끼 파일은 따로 보므로 여기선 뺀다."""
+    canary = set(n.lower() for n in RW_CANARY_NAMES)
+    keep = lambda ks: [k for k in ks if os.path.basename(k).lower() not in canary]   # noqa: E731
+    new, mod, rem = keep(diff["new"]), keep(diff["modified"]), keep(diff["removed"])
+    out = []
+    bad = [k for k in new if os.path.splitext(k)[1].lower() in RW_BAD_EXTS]
+    if len(bad) >= s["bad_ext_threshold"]:
+        out.append(("alert", "bad_ext", f"{label}랜섬웨어 확장자가 붙은 새 파일 {len(bad)}개 — 예: {_clip(bad[0], 80)}"))
+    rem_set = set(k.lower() for k in rem)
+    appended = []
+    for k in new:     # '보고서.xlsx' 가 사라지고 '보고서.xlsx.abcd' 가 생김 = 암호화하며 확장자를 붙인 모양
+        root, ext = os.path.splitext(k)
+        if ext and root.lower() in rem_set and os.path.splitext(root)[1].lower() in RW_DOC_EXTS:
+            appended.append(k)
+    if len(appended) >= s["rename_threshold"]:
+        out.append(("alert", "rename", f"{label}파일 {len(appended)}개가 '원래이름 + 새 확장자'로 바뀜 — 예: {_clip(appended[0], 80)}"))
+    notes = [k for k in new if _rw_is_note(k)]
+    if len(notes) >= s["note_threshold"]:
+        out.append(("alert", "note", f"{label}몸값 안내문으로 보이는 새 파일 {len(notes)}개 — 예: {_clip(notes[0], 80)}"))
+    total = len(new) + len(mod) + len(rem)
+    if total >= s["burst_files"]:
+        lvl = "alert" if out else "watch"
+        out.append((lvl, "burst", f"{label}파일이 한꺼번에 {total}개 바뀜(새 {len(new)} · 바뀜 {len(mod)} · 지워짐 {len(rem)})"))
+    return out
+
+
+def rw_backup_signals(diff, old, new, s, now_ns, label=""):
+    """백업 폴더 변화 → [(등급, 종류, 설명)]. 백업은 '한 번 쓰면 안 바뀌는' 파일이라 바뀜 · 지워짐 자체가 신호.
+    단 InfoGuard 자동 백업(infoguard-…)이 오래된 것 1~2개를 정리하는 건 정상, 막 쓰는 중인 새 파일의 커짐도 정상."""
+    out, settle = [], s["settle_minutes"] * 60 * 10**9
+    canary = set(n.lower() for n in RW_CANARY_NAMES)
+    changed = [k for k in diff["modified"]
+               if os.path.basename(k).lower() not in canary and now_ns - old[k][1] > settle]
+    if changed:
+        out.append(("alert", "bk_mod", f"{label}이미 있던 백업 파일 {len(changed)}개가 바뀜(백업은 한 번 쓰면 안 바뀜) — 예: {_clip(changed[0], 80)}"))
+    rem = [k for k in diff["removed"] if os.path.basename(k).lower() not in canary]
+    human = [k for k in rem if not os.path.basename(k).lower().startswith("infoguard-")]
+    auto = [k for k in rem if os.path.basename(k).lower().startswith("infoguard-")]
+    if human or len(auto) >= 3:
+        ex = (human or auto)[0]
+        out.append(("alert", "bk_del", f"{label}백업 파일 {len(rem)}개가 지워짐(사람이 만든 백업 {len(human)}개) — 예: {_clip(ex, 80)}"))
+    bad = [k for k in diff["new"] if os.path.splitext(k)[1].lower() in RW_BAD_EXTS or _rw_is_note(k)]
+    if bad:
+        out.append(("alert", "bk_bad", f"{label}백업 폴더에 랜섬웨어 흔적 파일 {len(bad)}개 — 예: {_clip(bad[0], 80)}"))
+    return out
+
+
+def _rw_canary_body():
+    tok = hashlib.sha256(os.urandom(16)).hexdigest()
+    return ("InfoGuard 미끼 파일입니다 — 열거나 고치거나 지우지 마세요.\r\n"
+            "이 파일이 바뀌거나 지워지면 랜섬웨어 의심 경보가 울립니다.\r\n"
+            f"token={tok}\r\n").encode("utf-8")
+
+
+def rw_canary_check(folder, rec, plant=True):
+    """폴더의 미끼 두 개 검사 → (문제 설명 목록, 새 기록 {이름: sha256}, 오류글자).
+    기록이 없는 미끼는 새로 심는다(첫 설치). 기록이 있는데 없거나 내용이 다르면 문제 — 그 뒤 다시 심어 다음 공격도 잡는다."""
+    rec, issues = dict(rec or {}), []
+    for name in RW_CANARY_NAMES:
+        p = os.path.join(folder, name)
+        try:
+            with open(p, "rb") as f:
+                cur = hashlib.sha256(f.read()).hexdigest()
+        except FileNotFoundError:
+            cur = None
+        except OSError as e:
+            cur = "?" + type(e).__name__      # 잠겨서 못 읽음 — 암호화 중일 수 있어 문제로 본다
+        if name in rec and cur != rec[name]:
+            issues.append(f"미끼 파일 {'지워짐' if cur is None else '못 읽음' if cur.startswith('?') else '내용 바뀜'}: {p}")
+        if name not in rec or cur != rec[name]:
+            if not plant:
+                continue
+            try:
+                body = _rw_canary_body()
+                with open(p, "wb") as f:
+                    f.write(body)
+                rec[name] = hashlib.sha256(body).hexdigest()
+            except OSError as e:
+                return issues, rec, f"미끼를 못 둠({type(e).__name__})"
+    return issues, rec, ""
+
+
+def load_rw_state(folder):
+    try:
+        with open(os.path.join(folder, _RW_STATE), encoding="utf-8") as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_rw_state(folder, st):
+    tmp = os.path.join(folder, _RW_STATE + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, os.path.join(folder, _RW_STATE))
+
+
+def fmt_rw_msg(items, host=""):
+    """알림 문구 — 하나라도 🔴 면 '랜섬웨어 의심', 대량 변경만이면 🟠."""
+    red = any(lv == "alert" for lv, _k, _l in items)
+    head = "🔴 랜섬웨어 의심" if red else "🟠 파일이 한꺼번에 많이 바뀜"
+    body = [f"· {ln}" for _lv, _k, ln in items[:12]] + ([f"· … {len(items) - 12}건 더"] if len(items) > 12 else [])
+    tail = (["", "지금 할 일: ① 이 폴더를 쓰는 PC · 서버의 랜선을 뽑기(전원은 끄지 말 것) ② 공유 폴더 연결 끊기",
+             "③ 서버 밖 백업이 안전한지 확인 ④ 바로 연락 — 몸값 안내문의 연락처로 연락하지 마세요."] if red
+            else ["", "대량 복사 · 정리 작업 중이면 무시해도 됩니다. 아니라면 어떤 프로그램이 바꾸는지 확인하세요."])
+    return "\n".join([f"[{_BRAND}] {head}" + (f" — {host}" if host else "")] + body + tail)
+
+
+class RansomWatch:
+    """폴더 목록을 기억해 두고 every_seconds 마다 비교한다. 첫 회는 목록만 잡고(기준) 알리지 않는다.
+    목록은 메모리에만 — 파일이 수만 개여도 상태 파일이 커지지 않게. 미끼 지문 · 쿨다운만 파일에 저장."""
+
+    def __init__(self, s, send=None, scan=rw_scan):
+        self.s, self.scan = s, scan
+        self.send = send or (lambda text: send_notification(text) if notify_channels() else {})
+        self.snap, self.bsnap = {}, {}
+
+    def tick(self, now=None):
+        """한 번 보기 → (알린 항목 [(등급, 종류, 설명)], 신호등 문제 글자)."""
+        s, now = self.s, now or datetime.now()
+        st = load_rw_state(s["state_dir"])
+        canaries, cool = st.get("canaries") or {}, st.get("cooldown") or {}
+        items, problems = [], []
+        now_ns = int(now.timestamp() * 10**9)
+        for kind, dirs in (("work", s["watch_dirs"]), ("backup", s["backup_dirs"])):
+            for d in dirs:
+                label = "[" + (os.path.basename(d.rstrip("/\\")) or d) + "] "
+                if s["canary"]:
+                    issues, canaries[d], cerr = rw_canary_check(d, canaries.get(d)) if os.path.isdir(d) else ([], canaries.get(d) or {}, "")
+                    items += [("alert", "canary", label + x) for x in issues]
+                    if cerr:
+                        problems.append(f"랜섬웨어 감시 {d}: {cerr}")
+                new, trunc, err = self.scan(d, s["max_files"])
+                if err:
+                    problems.append(f"랜섬웨어 감시 {d}: {err}")
+                if trunc:
+                    problems.append(f"랜섬웨어 감시 {d}: 파일이 {s['max_files']}개를 넘어 일부만 봄")
+                book = self.snap if kind == "work" else self.bsnap
+                old = book.get(d)
+                if old is not None and not (err and not new):
+                    diff = rw_diff(old, new)
+                    items += (rw_signals(diff, s, label) if kind == "work"
+                              else rw_backup_signals(diff, old, new, s, now_ns, label))
+                if not (err and not new):
+                    book[d] = new
+        fresh = []
+        for it in items:     # 같은 폴더 · 같은 종류는 쿨다운 동안 한 번만
+            key = it[1] + "|" + it[2].split("] ", 1)[0]
+            last = cool.get(key)
+            if last and now - datetime.fromisoformat(last) < timedelta(minutes=s["cooldown_minutes"]):
+                continue
+            cool[key] = now.strftime("%Y-%m-%dT%H:%M:%S")
+            fresh.append(it)
+        if fresh:
+            host = (os.environ.get("COMPUTERNAME") or "").strip()
+            self.send(fmt_rw_msg(fresh, host))
+        st.update({"canaries": canaries, "cooldown": cool, "last_tick": now.strftime("%Y-%m-%d %H:%M:%S")})
+        save_rw_state(s["state_dir"], st)
+        return fresh, " · ".join(problems[:3])
+
+
+
+# ── [M2] 첨부 검문소 — '열기 전에' 변장 파일 가려내기 ───────────────────────────
+# 메일 첨부가 떨어지는 폴더(다운로드 등)를 보다가, 새로 생긴 파일이 '문서인 척하는 실행 파일'인지
+# 열거나 실행하지 않고 — 이름과 맨 앞 몇 바이트(머리글)만 보고 — 판단한다. 막지 않고 알린다.
+_ATTACH = {}          # 설정 "attach": {...}
+_AT_STATE = "infoguard-attach.json"
+# 실행·스크립트·바로가기 — 문서가 아니라 '돌아가는' 종류
+AT_EXEC_EXTS = frozenset((
+    "exe", "com", "scr", "pif", "bat", "cmd", "lnk", "js", "jse", "vbs", "vbe", "wsf", "wsh",
+    "hta", "ps1", "psm1", "msi", "msp", "jar", "vb", "cpl", "reg", "scf", "inf", "application",
+    "gadget", "msc", "ws", "url"))
+# 통짜 이미지·가상디스크 — 인터넷 표식을 피해 안을 숨기는 그릇
+AT_CONTAINER_EXTS = frozenset(("iso", "img", "vhd", "vhdx", "cab", "dmg"))
+# 미끼로 자주 쓰는 '안전해 보이는' 확장자 — 이중 확장자의 앞쪽
+AT_DOC_EXTS = frozenset((
+    "pdf", "hwp", "hwpx", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv",
+    "jpg", "jpeg", "png", "gif", "zip", "rtf"))
+# 확장자 → 진짜 파일 머리글(처음 몇 바이트). 겉(확장자)과 속(머리글)이 다르면 변장.
+AT_MAGIC = {
+    "pdf": (b"%PDF",), "png": (b"\x89PNG",), "jpg": (b"\xff\xd8\xff",), "jpeg": (b"\xff\xd8\xff",),
+    "gif": (b"GIF87a", b"GIF89a"),
+    "zip": (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"),
+    "docx": (b"PK\x03\x04",), "xlsx": (b"PK\x03\x04",), "pptx": (b"PK\x03\x04",), "hwpx": (b"PK\x03\x04",),
+    "doc": (b"\xd0\xcf\x11\xe0",), "xls": (b"\xd0\xcf\x11\xe0",), "ppt": (b"\xd0\xcf\x11\xe0",),
+    "hwp": (b"\xd0\xcf\x11\xe0",),
+}
+AT_BIDI = tuple("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")   # 글자 방향을 뒤집는 특수문자
+AT_DEFAULTS = {
+    "enabled": False,
+    "every_seconds": 15,       # 다운로드는 빨리 봐야 '열기 전'을 잡는다
+    "watch_dirs": [],          # 메일 첨부가 떨어지는 폴더(다운로드 · 바탕화면 등)
+    "max_bytes": 20_000_000,   # 이보다 큰 파일은 머리글만(압축 속은 안 봄)
+    "zip_members": 400,        # 압축 안을 이만큼까지만 본다(이름만 읽음, 풀지 않음)
+    "cooldown_minutes": 60,    # 같은 파일은 이 시간 안에 다시 안 알림
+    "state_dir": "",
+}
+
+
+def attach_settings(raw=None):
+    s = dict(AT_DEFAULTS)
+    s.update(raw if isinstance(raw, dict) else (_ATTACH or {}))
+    errs = []
+    for k, lo in (("every_seconds", 5), ("max_bytes", 1000), ("zip_members", 1), ("cooldown_minutes", 0)):
+        try:
+            s[k] = max(lo, int(s[k]))
+        except (TypeError, ValueError):
+            errs.append(f"{k} 는 숫자여야 함")
+    v = s.get("watch_dirs") or []
+    if isinstance(v, str):
+        v = [v]
+    if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() for x in v):
+        errs.append("watch_dirs 는 폴더 경로 목록이어야 함")
+        v = []
+    s["watch_dirs"] = [os.path.abspath(x.strip()) for x in v]
+    if s.get("enabled") and not s["watch_dirs"]:
+        errs.append("watch_dirs 가 비어 있음")
+    s["state_dir"] = str(s.get("state_dir") or "").strip() or os.path.dirname(os.path.abspath(__file__))
+    return s, errs
+
+
+def _at_exts(name):
+    """파일 이름 → 소문자 확장자 목록(앞부분부터). 'a.pdf.lnk' → ['pdf','lnk']."""
+    return [p for p in name.lower().split(".")[1:] if p]
+
+
+def m2_inspect(path, read_bytes=True, max_bytes=20_000_000, zip_members=400):
+    """파일 하나를 '열지 않고' 검사 → [(등급, 종류, 설명)]. 비었으면 멀쩡해 보인다는 뜻.
+    등급: alert=🔴 변장이 뚜렷, watch=🟠 수상(확인 권장)."""
+    name = os.path.basename(path)
+    low = name.lower()
+    exts = _at_exts(name)
+    ext = exts[-1] if exts else ""
+    out = []
+    # 1) 글자 방향을 뒤집는 특수문자 — 'fdp.exe' 를 'exe.pdf' 처럼 보이게 함
+    if any(c in name for c in AT_BIDI):
+        out.append(("alert", "rlo", f"파일 이름에 글자를 뒤집는 숨은 문자가 있음(확장자 속임) — {_clip(name, 60)}"))
+    # 2) 확장자 앞 공백 밀어내기 — 'invoice            .exe'
+    if re.search(r"\s{12,}\.", name) and ext in AT_EXEC_EXTS:
+        out.append(("alert", "pad", f"확장자 앞에 긴 공백으로 진짜 확장자를 가림 — {_clip(name, 60)}"))
+    # 3) 이중 확장자 — 앞은 문서, 끝은 실행/그릇
+    decoy = [e for e in exts[:-1] if e in AT_DOC_EXTS]
+    if ext in (AT_EXEC_EXTS | AT_CONTAINER_EXTS) and decoy:
+        out.append(("alert", "double_ext",
+                    f"이중 확장자: '{decoy[-1]}' 문서인 척하지만 실제는 '.{ext}'({'실행 파일' if ext in AT_EXEC_EXTS else '통짜 그릇'}) — {_clip(name, 60)}"))
+    # 4) 위험한 진짜 확장자(이중이 아니어도)
+    elif ext in AT_EXEC_EXTS:
+        out.append(("alert", "exec_ext", f"문서가 아니라 실행·스크립트 파일(.{ext}) — {_clip(name, 60)}"))
+    elif ext in AT_CONTAINER_EXTS:
+        out.append(("watch", "container", f"통짜 그릇 파일(.{ext}) — 안을 숨겨 백신·인터넷 표식을 피할 수 있음 — {_clip(name, 60)}"))
+    # 5) 겉과 속 비교(머리글) + 6) 압축 속 들여다보기
+    if read_bytes:
+        try:
+            size = os.path.getsize(path)
+            with open(path, "rb") as f:
+                head = f.read(8)
+        except OSError:
+            return out
+        if head[:2] == b"MZ" and ext not in AT_EXEC_EXTS:
+            out.append(("alert", "mz", f"속은 윈도우 실행 파일(MZ)인데 이름은 '.{ext or '?'}' — {_clip(name, 60)}"))
+        elif ext in AT_MAGIC and head and not any(head.startswith(m) for m in AT_MAGIC[ext]):
+            out.append(("watch", "magic", f"'.{ext}' 라면서 속 머리글이 다름(그 종류 문서가 아님) — {_clip(name, 60)}"))
+        if ext == "zip" and size <= max_bytes:
+            out += _m2_zip(path, zip_members)
+    return out
+
+
+def _m2_zip(path, limit):
+    """압축을 풀지 않고 '목록만' 읽어 속을 본다 → [(등급, 종류, 설명)]."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as z:
+            infos = z.infolist()[:limit]
+    except (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError):
+        return [("watch", "zip_bad", f"압축을 읽지 못함(깨졌거나 특이한 형식) — {_clip(os.path.basename(path), 60)}")]
+    out = []
+    if any(i.flag_bits & 0x1 for i in infos):
+        out.append(("watch", "zip_pw", f"비밀번호 걸린 압축 — 백신이 속을 못 봄(본문에 비번을 적어 보내는 수법) — {_clip(os.path.basename(path), 60)}"))
+    bad = [i.filename for i in infos if (_at_exts(os.path.basename(i.filename))[-1:] or [""])[0] in AT_EXEC_EXTS]
+    if bad:
+        out.append(("alert", "zip_exec", f"압축 속에 실행·스크립트 파일 {len(bad)}개 — 예: {_clip(os.path.basename(bad[0]), 50)}"))
+    return out
+
+
+def load_attach_state(folder):
+    try:
+        with open(os.path.join(folder, _AT_STATE), encoding="utf-8") as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_attach_state(folder, st):
+    tmp = os.path.join(folder, _AT_STATE + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, os.path.join(folder, _AT_STATE))
+
+
+def fmt_attach_msg(items, host=""):
+    red = any(lv == "alert" for lv, _k, _d in items)
+    head = "🔴 위험한 첨부로 보임 — 열지 마세요" if red else "🟠 확인이 필요한 첨부"
+    body = [f"· {d}" for _lv, _k, d in items[:12]] + ([f"· … {len(items) - 12}건 더"] if len(items) > 12 else [])
+    tail = (["", "열기 전입니다. 보낸 사람에게 전화로 확인 전까지 열지 말고, 관리자에게 알려 주세요."] if red
+            else ["", "예상한 첨부가 맞는지 보낸 사람에게 확인하세요."])
+    return "\n".join([f"[{_BRAND}] {head}" + (f" — {host}" if host else "")] + body + tail)
+
+
+class AttachWatch:
+    """첨부 폴더를 기억해 두고 새로 생긴 파일만 검사한다. 첫 회는 기준만 잡고 조용(이미 있던 건 안 알림)."""
+
+    def __init__(self, s, send=None, inspect=m2_inspect):
+        self.s, self.inspect = s, inspect
+        self.send = send or (lambda text: send_notification(text) if notify_channels() else {})
+        self.seen = {}        # 폴더 → 본 파일 상대경로 집합
+
+    def tick(self, now=None):
+        s, now = self.s, now or datetime.now()
+        st = load_attach_state(s["state_dir"])
+        cool = st.get("cooldown") or {}
+        fresh, problems = [], []
+        for d in s["watch_dirs"]:
+            snap, _trunc, err = rw_scan(d, 50000)
+            if err:
+                problems.append(f"첨부 검문 {d}: {err}")
+                continue
+            base = self.seen.get(d)
+            if base is None:
+                self.seen[d] = set(snap)
+                continue
+            for rel in sorted(k for k in snap if k not in base):
+                p = os.path.join(d, rel)
+                for lv, kind, desc in self.inspect(p, max_bytes=s["max_bytes"], zip_members=s["zip_members"]):
+                    key = rel + "|" + kind
+                    last = cool.get(key)
+                    if last and now - datetime.fromisoformat(last) < timedelta(minutes=s["cooldown_minutes"]):
+                        continue
+                    cool[key] = now.strftime("%Y-%m-%dT%H:%M:%S")
+                    fresh.append((lv, kind, desc))
+            self.seen[d] = set(snap)
+        if fresh:
+            host = (os.environ.get("COMPUTERNAME") or "").strip()
+            self.send(fmt_attach_msg(fresh, host))
+        st["cooldown"] = {k: v for k, v in cool.items() if now - datetime.fromisoformat(v) < timedelta(days=2)}
+        st["last_tick"] = now.strftime("%Y-%m-%d %H:%M:%S")
+        save_attach_state(s["state_dir"], st)
+        return fresh, " · ".join(problems[:3])
+
+
+# ── [M3] 프로세스 감시 — 문서·메일이 PowerShell 을 띄우면 경보 ────────────────────
+# 워드·엑셀·아웃룩·브라우저·압축 프로그램이 PowerShell·cmd·스크립트 호스트를 '자식'으로 띄우는 것은
+# 정상 업무에선 드물고, 매크로·첨부 감염의 전형적 첫 동작이다. 윈도우 보안 로그(4688)를 읽어 그 조합만 알린다.
+# ※ 4688 '프로세스 만들기 감사'(+ 명령줄 기록)는 서버/그룹정책 설정이 필요 → 켜기는 대표님 승인. 코드는 설정만 되면 동작.
+_PROC_LOG = "Security"
+_PROC_STATE = "infoguard-proc.json"
+PROC_PARENTS = frozenset((      # 첨부·문서·메일·브라우저·압축 — 여기서 쉘이 나오면 수상
+    "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "hwp.exe", "hwpx.exe", "acrord32.exe",
+    "chrome.exe", "msedge.exe", "firefox.exe", "whale.exe", "7zfm.exe", "winrar.exe", "bandizip.exe",
+    "alzip.exe", "explorer.exe", "wscript.exe", "cscript.exe", "mshta.exe"))
+PROC_CHILDREN = frozenset((     # 공격이 즐겨 쓰는 쉘·스크립트·내려받기 도구
+    "powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe", "mshta.exe", "rundll32.exe",
+    "regsvr32.exe", "bitsadmin.exe", "certutil.exe", "curl.exe", "wmic.exe", "msbuild.exe",
+    "installutil.exe", "regasm.exe", "regsvcs.exe", "cmstp.exe", "msiexec.exe"))
+PROC_DEFAULTS = {"enabled": False, "every_seconds": 60, "state_dir": ""}
+
+
+def proc_settings(raw=None):
+    s = dict(PROC_DEFAULTS)
+    s.update(raw if isinstance(raw, dict) else (_PROC or {}))
+    errs = []
+    try:
+        s["every_seconds"] = max(10, int(s["every_seconds"]))
+    except (TypeError, ValueError):
+        errs.append("every_seconds 는 숫자여야 함")
+    s["state_dir"] = str(s.get("state_dir") or "").strip() or os.path.dirname(os.path.abspath(__file__))
+    return s, errs
+
+
+def proc_query(after_id=None, runner=_def_run, max_events=400, since_hours=None):
+    """보안 로그에서 프로세스 만들기(4688)만 읽는다 → (사건[오래된 것 먼저], 오류글자). parse_def_events 를 함께 씀."""
+    cond = "EventID=4688"
+    if after_id is not None:
+        cond += f" and EventRecordID>{int(after_id)}"
+    if since_hours is not None:
+        cond += f" and TimeCreated[timediff(@SystemTime) <= {int(since_hours) * 3600000}]"
+    rc, out, err = runner(["wevtutil", "qe", _PROC_LOG, f"/q:*[System[{cond}]]", "/f:xml",
+                           "/rd:true", f"/c:{int(max_events)}"])
+    if rc != 0:
+        return [], (err or out or f"wevtutil 종료코드 {rc}").strip()[:300]
+    return sorted(parse_def_events(out), key=lambda e: e["rid"]), ""
+
+
+def proc_latest_id(runner=_def_run):
+    rc, out, err = runner(["wevtutil", "qe", _PROC_LOG, "/q:*[System[EventID=4688]]", "/f:xml", "/rd:true", "/c:1"])
+    if rc != 0:
+        return None, (err or out or f"wevtutil 종료코드 {rc}").strip()[:300]
+    evs = parse_def_events(out)
+    return (evs[0]["rid"] if evs else 0), ""
+
+
+def proc_describe(ev):
+    """4688 하나 → (등급, 한 줄). 수상한 부모→자식 조합이면 alert, 아니면 ('','')."""
+    d = ev.get("data") or {}
+    child = os.path.basename((d.get("NewProcessName") or "")).lower()
+    parent = os.path.basename((d.get("ParentProcessName") or d.get("ProcessName") or "")).lower()
+    if parent in PROC_PARENTS and child in PROC_CHILDREN:
+        t = ev.get("at", "")[11:16]
+        who = (d.get("SubjectUserName") or "").strip()
+        cmd = _clip((d.get("CommandLine") or "").strip(), 120)
+        line = f"{t} {parent} 가 {child} 를 띄움" + (f" (사용자 {who})" if who and who.lower() != "-" else "")
+        if cmd:
+            line += f" — {cmd}"
+        return "alert", _clip(line, 300)
+    return "", ""
+
+
+def load_proc_state(folder):
+    try:
+        with open(os.path.join(folder, _PROC_STATE), encoding="utf-8") as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_proc_state(folder, st):
+    tmp = os.path.join(folder, _PROC_STATE + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, os.path.join(folder, _PROC_STATE))
+
+
+def proc_poll(state, runner=_def_run, now=None):
+    """한 번 읽기 → (알릴 줄들, 새 상태). 첫 실행은 책갈피만 꽂고 옛 기록은 안 알림."""
+    now = now or datetime.now()
+    st = dict(state or {})
+    st["last_poll"] = now.strftime("%Y-%m-%d %H:%M:%S")
+    if st.get("bookmark") is None:
+        rid, err = proc_latest_id(runner)
+        st["error"] = err
+        if rid is not None:
+            st["bookmark"] = rid
+        return [], st
+    evs, err = proc_query(st["bookmark"], runner)
+    st["error"] = err
+    alerts = []
+    for ev in evs:
+        lv, line = proc_describe(ev)
+        if lv == "alert":
+            alerts.append(line)
+        st["bookmark"] = max(st.get("bookmark") or 0, ev["rid"])
+    if evs:
+        st["bookmark"] = max(st.get("bookmark") or 0, evs[-1]["rid"])
+    return alerts, st
+
+
+def fmt_proc_msg(lines, host=""):
+    body = [f"· {ln}" for ln in lines[:12]] + ([f"· … {len(lines) - 12}건 더"] if len(lines) > 12 else [])
+    tail = ["", "문서·메일·브라우저가 PowerShell·cmd 를 띄우는 것은 매크로·첨부 감염의 전형입니다. 해당 PC 를 바로 확인하세요."]
+    return "\n".join([f"[{_BRAND}] 🔴 수상한 프로그램 실행 {len(lines)}건" + (f" — {host}" if host else "")] + body + tail)
+
+
+def proc_problem(st):
+    if st.get("error"):
+        return "프로세스 감시 기록을 못 읽음: " + _clip(st["error"], 100)
+    return ""
+
+
+def proc_check_once(s, runner=_def_run, send=None):
+    send = send or (lambda text: send_notification(text) if notify_channels() else {})
+    st = load_proc_state(s["state_dir"])
+    alerts, st = proc_poll(st, runner)
+    if alerts:
+        host = (st.get("host") or os.environ.get("COMPUTERNAME") or "").strip()
+        send(fmt_proc_msg(alerts, host))
+    save_proc_state(s["state_dir"], st)
+    return alerts, st
+
+
+
 def build_dashboard_payload(results, dist, timeline=None):
     """탐지 결과(dict) → 화면이 읽을 JSON-안전 자료. '자료/보여주기 분리' 원칙 그대로.
 
@@ -4967,6 +5826,28 @@ def run_dashboard(a):
         dbb_on = bool(dbb_s.get("enabled")) and not dbb_errs
         dbb_running = threading.Event()
         dbb_cfg_problem = ("DB 자동 백업 설정 오류: " + " / ".join(dbb_errs)) if dbb_s.get("enabled") and dbb_errs else ""
+        # [M1] Defender 경보 — 켜져 있으면 every_seconds 마다 새 기록만 읽어 알린다
+        def_s, def_errs = def_settings()
+        def_on = bool(def_s.get("enabled")) and not def_errs
+        def_prob = ("Defender 경보 설정 오류: " + " / ".join(def_errs)) if def_s.get("enabled") and def_errs else ""
+        last_def = 0.0
+        # [R1~R3] 랜섬웨어 감시 — 켜져 있으면 every_seconds 마다 폴더를 비교
+        rw_s, rw_errs = rw_settings()
+        rw_on = bool(rw_s.get("enabled")) and not rw_errs
+        rw_prob = ("랜섬웨어 감시 설정 오류: " + " / ".join(rw_errs)) if rw_s.get("enabled") and rw_errs else ""
+        rw = RansomWatch(rw_s) if rw_on else None
+        last_rw = 0.0
+        # [M2] 첨부 검문소 — 다운로드 등에 새로 떨어진 변장 파일을 '열기 전에'
+        at_s, at_errs = attach_settings()
+        at_on = bool(at_s.get("enabled")) and not at_errs
+        at_prob = ("첨부 검문 설정 오류: " + " / ".join(at_errs)) if at_s.get("enabled") and at_errs else ""
+        aw = AttachWatch(at_s) if at_on else None
+        last_at = 0.0
+        # [M3] 프로세스 감시 — 문서·메일이 쉘을 띄우면(보안 로그 4688, 켜기는 승인 필요)
+        pr_s, pr_errs = proc_settings()
+        pr_on = bool(pr_s.get("enabled")) and not pr_errs
+        pr_prob = ("프로세스 감시 설정 오류: " + " / ".join(pr_errs)) if pr_s.get("enabled") and pr_errs else ""
+        last_pr = 0.0
 
         def _dbb_job():
             try:
@@ -5025,9 +5906,45 @@ def run_dashboard(a):
                         dbb_running.set()
                         threading.Thread(target=_dbb_job, daemon=True).start()   # 오래 걸려도 알림을 막지 않게 따로
                     dbb_prob = dbb_problem(dbb_s, dbb_st, datetime.now())
+                if def_on and now_ts - last_def >= def_s["every_seconds"]:
+                    last_def = now_ts
+                    try:
+                        d_alerts, _d_digest, d_st = def_check_once(def_s)
+                        for ln in d_alerts:
+                            print("🛡 PC 보안 경보: " + ln)
+                        def_prob = def_problem(d_st)
+                    except Exception as e:  # noqa: BLE001 — Defender 읽기가 실패해도 상황판은 멈추지 않는다
+                        def_prob = f"Defender 경보 읽기 중 예외: {type(e).__name__}"
+                if rw_on and now_ts - last_rw >= rw_s["every_seconds"]:
+                    last_rw = now_ts
+                    try:
+                        r_items, rw_prob = rw.tick()
+                        for _lv, _k, ln in r_items:
+                            print("🧱 랜섬웨어 감시: " + ln)
+                    except Exception as e:  # noqa: BLE001 — 폴더 읽기가 실패해도 상황판은 멈추지 않는다
+                        rw_prob = f"랜섬웨어 감시 중 예외: {type(e).__name__}"
+                if at_on and now_ts - last_at >= at_s["every_seconds"]:
+                    last_at = now_ts
+                    try:
+                        a_items, at_prob = aw.tick()
+                        for _lv, _k, ln in a_items:
+                            print("📎 첨부 검문: " + ln)
+                    except Exception as e:  # noqa: BLE001
+                        at_prob = f"첨부 검문 중 예외: {type(e).__name__}"
+                if pr_on and now_ts - last_pr >= pr_s["every_seconds"]:
+                    last_pr = now_ts
+                    try:
+                        p_alerts, p_st = proc_check_once(pr_s)
+                        for ln in p_alerts:
+                            print("🧬 프로세스 감시: " + ln)
+                        pr_prob = proc_problem(p_st)
+                    except Exception as e:  # noqa: BLE001
+                        pr_prob = f"프로세스 감시 중 예외: {type(e).__name__}"
                 health = {"problems": mon.problems() + ([stall] if stall else [])
-                          + ([hb.problem()] if hb.problem() else []) + ([dbb_prob] if dbb_prob else []),
-                          "watching": bool(mon.urls or stall_min or hb.on or dbb_on),
+                          + ([hb.problem()] if hb.problem() else []) + ([dbb_prob] if dbb_prob else [])
+                          + ([def_prob] if def_prob else []) + ([rw_prob] if rw_prob else [])
+                          + ([at_prob] if at_prob else []) + ([pr_prob] if pr_prob else []),
+                          "watching": bool(mon.urls or stall_min or hb.on or dbb_on or def_on or rw_on or at_on or pr_on),
                           "at": datetime.now().strftime("%H:%M:%S")}
                 with lock:
                     state["health"] = health
@@ -5260,6 +6177,23 @@ def run_dashboard(a):
         print(f"💾 DB 자동 백업 켜짐: 매일 {_s['at']} · {_s['database']} → {_s['dir']}"
               + (f" + 서버 밖 {_s['offsite_dir']}" if _s["offsite_dir"] else " (서버 밖 사본 없음)")
               if not _e else "⚠ DB 자동 백업 설정 오류로 끕니다: " + " / ".join(_e))
+    if _DEFENDER.get("enabled"):
+        _s, _e = def_settings()
+        print(f"🛡 Defender 경보 켜짐: {_s['every_seconds']}초마다" if not _e
+              else "⚠ Defender 경보 설정 오류로 끕니다: " + " / ".join(_e))
+    if _RANSOM.get("enabled"):
+        _s, _e = rw_settings()
+        print(f"🧱 랜섬웨어 감시 켜짐: 업무 폴더 {len(_s['watch_dirs'])}곳 · 백업 폴더 {len(_s['backup_dirs'])}곳 · {_s['every_seconds']}초마다"
+              + (" · 미끼 파일" if _s["canary"] else "") if not _e
+              else "⚠ 랜섬웨어 감시 설정 오류로 끕니다: " + " / ".join(_e))
+    if _ATTACH.get("enabled"):
+        _s, _e = attach_settings()
+        print(f"📎 첨부 검문 켜짐: 폴더 {len(_s['watch_dirs'])}곳 · {_s['every_seconds']}초마다" if not _e
+              else "⚠ 첨부 검문 설정 오류로 끕니다: " + " / ".join(_e))
+    if _PROC.get("enabled"):
+        _s, _e = proc_settings()
+        print(f"🧬 프로세스 감시 켜짐: {_s['every_seconds']}초마다(보안 로그 4688 필요)" if not _e
+              else "⚠ 프로세스 감시 설정 오류로 끕니다: " + " / ".join(_e))
     if _HEALTH.get("urls") or _HEALTH.get("log_stall_minutes"):
         print(f"🩺 감시: 사이트 {len(_HEALTH.get('urls') or [])}곳, 로그 멈춤 {_HEALTH.get('log_stall_minutes', 0)}분")
     srv = ThreadingHTTPServer((a.host, a.dashboard), Handler)
@@ -5304,6 +6238,18 @@ def main():
                    help="설정 파일의 알림 채널로 시험 메시지를 보내고 결과만 보여준 뒤 끝낸다")
     p.add_argument("--db-backup", action="store_true",
                    help="설정 db_backup 대로 업무 DB 를 지금 한 번 백업·검사하고 결과를 보여준 뒤 끝낸다")
+    p.add_argument("--defender-check", action="store_true",
+                   help="[M1] Defender 새 기록을 한 번 읽어 알림까지 보내고 끝낸다(첫 실행은 책갈피만 꽂음)")
+    p.add_argument("--defender-recent", type=int, nargs="?", const=24, metavar="HOURS",
+                   help="[M1] 최근 N시간(기본 24) Defender 경보 기록을 보여주기만 한다(알림·책갈피 안 건드림)")
+    p.add_argument("--pc-guard", action="store_true",
+                   help="[M1] 직원 PC 지킴이 — 상황판 없이 Defender 경보만 계속 읽어 알린다(Ctrl+C 로 중지)")
+    p.add_argument("--ransom-check", action="store_true",
+                   help="[R1~R3] 랜섬웨어 감시 폴더를 한 번 점검(미끼 두기 · 검사 · 파일 수)하고 끝낸다 — 설치 확인용")
+    p.add_argument("--attach-check", metavar="경로", nargs="?", const="",
+                   help="[M2] 파일 하나 또는 폴더를 '열지 않고' 검사해 변장 여부를 보여준다(경로 없으면 설정 attach.watch_dirs)")
+    p.add_argument("--proc-recent", type=int, nargs="?", const=24, metavar="HOURS",
+                   help="[M3] 최근 N시간(기본 24) 보안 로그 4688 에서 문서·메일→쉘 조합을 보여준다(알림·책갈피 안 건드림)")
     p.add_argument("--show-db", type=int, nargs="?", const=30, metavar="N",
                    help="쌓인 침투 흔적 DB 에서 최근 N건(기본 30)을 표로 보여주고 끝낸다")
     a = p.parse_args()
@@ -5324,6 +6270,127 @@ def main():
         if res["removed"]:
             print(f"  (오래된 자동 백업 {res['removed']}개 정리)")
         sys.exit(1 if res["status"] == "fail" else 0)
+    if a.defender_recent is not None:   # [M1] 보기만
+        evs, err = def_query(since_hours=a.defender_recent)
+        if err:
+            print("Defender 기록을 못 읽었습니다: " + err)
+            sys.exit(1)
+        print(f"최근 {a.defender_recent}시간 Defender 경보 기록 {len(evs)}건")
+        for ev in evs:
+            lv, ln = def_describe(ev)
+            print(f"  [{ {'alert': '경보', 'watch': '감사', 'info': '상태'}.get(lv, lv) }] {ev['at'][:10]} {ln}")
+        return
+    if a.attach_check is not None:      # [M2] 파일/폴더 한 번 검사(열지 않음)
+        load_config(a.config)
+        s, _e = attach_settings()
+        targets = [a.attach_check] if a.attach_check else s["watch_dirs"]
+        if not targets:
+            print("검사할 경로를 주거나 설정 attach.watch_dirs 를 채우세요.")
+            sys.exit(1)
+        files, bad = [], False
+        for t in targets:
+            if os.path.isdir(t):
+                snap, _tr, _er = rw_scan(t, 50000)
+                files += [os.path.join(t, r) for r in snap]
+            elif os.path.isfile(t):
+                files.append(t)
+            else:
+                print(f"⚠ 없음: {t}"); bad = True
+        for fp in files:
+            items = m2_inspect(fp, max_bytes=s["max_bytes"], zip_members=s["zip_members"])
+            if items:
+                bad = True
+                print(f"\n⚠ {os.path.basename(fp)}")
+                for lv, _k, d in items:
+                    print(("   🔴 " if lv == "alert" else "   🟠 ") + d)
+            else:
+                print(f"✓ {os.path.basename(fp)} — 문서로 보임")
+        sys.exit(1 if bad else 0)
+    if a.proc_recent is not None:       # [M3] 보기만
+        evs, err = proc_query(since_hours=a.proc_recent)
+        if err:
+            print("보안 로그(4688)를 못 읽었습니다: " + err
+                  + "\n(관리자 권한 + '프로세스 만들기 감사'가 켜져 있어야 합니다)")
+            sys.exit(1)
+        hits = [ln for ev in evs for lv, ln in [proc_describe(ev)] if lv == "alert"]
+        print(f"최근 {a.proc_recent}시간 4688 {len(evs)}건 중 수상한 문서·메일→쉘 조합 {len(hits)}건")
+        for ln in hits:
+            print("  🔴 " + ln)
+        return
+    if a.ransom_check:            # [R1~R3] 한 번 점검 — 미끼 두기 · 미끼 검사 · 폴더 읽기
+        load_config(a.config)
+        s, errs = rw_settings(dict(_RANSOM, enabled=True))
+        if errs:
+            print("⚠ ransom 설정 오류: " + " / ".join(errs))
+            sys.exit(1)
+        st = load_rw_state(s["state_dir"])
+        canaries, bad = st.get("canaries") or {}, False
+        for d in s["watch_dirs"] + s["backup_dirs"]:
+            snap, trunc, err = rw_scan(d, s["max_files"])
+            issues, cerr = [], ""
+            if s["canary"] and os.path.isdir(d):
+                issues, canaries[d], cerr = rw_canary_check(d, canaries.get(d))
+            bad = bad or bool(err or cerr or issues)
+            print(f"{'⚠' if err or cerr or issues else '✓'} {d} — 파일 {len(snap)}개" + (" (일부만)" if trunc else "")
+                  + (f" · {err}" if err else "") + (f" · {cerr}" if cerr else "")
+                  + ("".join(f"\n    🔴 {x}" for x in issues)))
+        st["canaries"] = canaries
+        save_rw_state(s["state_dir"], st)
+        sys.exit(1 if bad else 0)
+    if a.defender_check or a.pc_guard:  # [M1] 한 번 / 계속
+        load_config(a.config)
+        s, errs = def_settings()
+        if errs:
+            print("⚠ defender 설정 오류: " + " / ".join(errs))
+            sys.exit(1)
+        if not notify_channels():
+            print("(알림 채널이 없어 화면에만 보여줍니다 — logsentry.json 의 notify)")
+        rw_s, rw_errs = rw_settings()       # [R1~R3] PC 지킴이는 랜섬웨어 감시도 같이(켜져 있으면)
+        rw = RansomWatch(rw_s) if a.pc_guard and rw_s.get("enabled") and not rw_errs else None
+        if rw_s.get("enabled") and rw_errs:
+            print("⚠ ransom 설정 오류로 랜섬웨어 감시는 끕니다: " + " / ".join(rw_errs))
+        at_s2, at_errs2 = attach_settings()   # [M2] 첨부 검문도 같이
+        aw = AttachWatch(at_s2) if a.pc_guard and at_s2.get("enabled") and not at_errs2 else None
+        pr_s2, pr_errs2 = proc_settings()     # [M3] 프로세스 감시도 같이
+        pr_on2 = a.pc_guard and pr_s2.get("enabled") and not pr_errs2
+        last_rw = last_at = last_pr = 0.0
+        while True:
+            if rw and time.time() - last_rw >= rw_s["every_seconds"]:
+                last_rw = time.time()
+                r_items, r_prob = rw.tick()
+                for lv, _k, ln in r_items:
+                    print(("🔴 " if lv == "alert" else "🟠 ") + ln)
+                if r_prob:
+                    print("⚠ " + r_prob)
+            if aw and time.time() - last_at >= at_s2["every_seconds"]:
+                last_at = time.time()
+                a_items, a_prob = aw.tick()
+                for lv, _k, ln in a_items:
+                    print(("🔴 " if lv == "alert" else "🟠 ") + ln)
+                if a_prob:
+                    print("⚠ " + a_prob)
+            if pr_on2 and time.time() - last_pr >= pr_s2["every_seconds"]:
+                last_pr = time.time()
+                p_alerts, p_st = proc_check_once(pr_s2)
+                for ln in p_alerts:
+                    print("🔴 " + ln)
+                if proc_problem(p_st):
+                    print("⚠ " + proc_problem(p_st))
+            alerts, digest, st = def_check_once(s)
+            if st.get("error"):
+                print("⚠ " + def_problem(st))
+            for ln in alerts:
+                print("🔴 " + ln)
+            for ln in digest:
+                print("🟠 " + ln)
+            if a.defender_check:
+                print(f"책갈피 {st.get('bookmark')} · 바로 알림 {len(alerts)}건 · 감사 모아둠 {len(st.get('pending_watch') or [])}건")
+                sys.exit(1 if st.get("error") else 0)
+            try:
+                time.sleep(s["every_seconds"])
+            except KeyboardInterrupt:
+                print("\nPC 지킴이 중지.")
+                return
     if a.show_db is not None:     # DB 조회만 하고 끝(상황판 안 켜도 됨)
         print_db(a.db, a.show_db)
         return
