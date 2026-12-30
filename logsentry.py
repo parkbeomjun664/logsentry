@@ -128,7 +128,7 @@ def load_config(path):
     if not path or not os.path.exists(path):
         return thresholds
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:   # utf-8-sig: 메모장·PowerShell 이 붙이는 BOM 도 견딤
             cfg = json.load(f)
     except Exception as e:  # noqa: BLE001
         print(f"⚠ 설정 파일 {path} 를 못 읽어 기본값으로 진행합니다: {e}")

@@ -1,0 +1,10 @@
+{
+  "_설명": "직원 PC 지킴이 설정 예시. install-pc-guard.ps1 이 이 모양으로 infoguard-pc.json 을 자동 생성한다(경로는 그 PC에 맞게 채움). 손으로 바꾸려면 메모장으로 열어 저장(BOM 있어도 됨).",
+  "notify": {
+    "_설명": "비우면 알림이 화면/로그에만 남는다. 관리자 메일로 모으려면 아래를 채운다(앱 비밀번호는 비밀이니 PC마다 넣지 말고 중앙 서버로 모으는 방식을 권장).",
+    "email": {}
+  },
+  "defender": { "enabled": true, "every_seconds": 60, "state_dir": "" },
+  "attach":   { "enabled": true, "every_seconds": 15, "watch_dirs": ["C:/Users/<사용자>/Downloads", "C:/Users/<사용자>/Desktop/첨부_검사함"], "max_bytes": 20000000, "zip_members": 400, "cooldown_minutes": 60, "state_dir": "" },
+  "proc":     { "enabled": true, "every_seconds": 60, "state_dir": "" }
+}
