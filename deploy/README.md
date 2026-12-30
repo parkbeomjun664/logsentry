@@ -9,10 +9,10 @@
 | `install-pc-guard.ps1` | 설치(아래 참고) |
 | `uninstall-pc-guard.ps1` | 제거(예약 작업·설치 폴더·바탕화면 버튼) |
 | `infoguard-pc.example.json` | 설정 예시(설치 스크립트가 자동 생성하므로 보통 손댈 필요 없음) |
-| `../logsentry.py` | 본체(단일 파일) — 설치 스크립트가 복사함 |
+| `../logsentry.py` | 본체(단일 파일). 설치 스크립트가 복사하면서 이 PC에는 **`infoguard.py`** 라는 이름으로 깔립니다 |
 
 ## 설치하면 생기는 것(그 PC의 '내 계정'에만)
-1. `%LOCALAPPDATA%\InfoGuard\` 에 `logsentry.py` + 설정 + 로그
+1. `%LOCALAPPDATA%\InfoGuard\` 에 `infoguard.py` + 설정 + 로그
 2. 바탕화면 **`첨부_검사함`** 폴더(+ `_먼저읽기.txt`) 와 **`첨부_검사하기`** 버튼
 3. 로그온마다 자동 시작하는 백그라운드 지킴이(시작프로그램 바로가기 `InfoGuard.lnk`)
    - **M1** 백신(Defender) 경보 중계 · **M2** 첨부 검문(다운로드 + 검사함 폴더) · **M3** 프로세스 감시

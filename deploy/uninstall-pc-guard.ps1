@@ -20,9 +20,9 @@ if (Test-Path $Lnk) { Remove-Item $Lnk -Force; Write-Host "[*] 시작프로그�
 Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
 
-# 2) 혹시 돌고 있는 백그라운드 프로세스 정리(이 PC의 logsentry pc-guard)
+# 2) 혹시 돌고 있는 백그라운드 프로세스 정리(이 PC의 pc-guard — 새 infoguard.py·옛 logsentry.py 둘 다)
 Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -like '*logsentry.py*--pc-guard*' } |
+    Where-Object { $_.CommandLine -like '*--pc-guard*' -and ($_.CommandLine -like '*infoguard.py*' -or $_.CommandLine -like '*logsentry.py*') } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
 # 3) 바탕화면 버튼

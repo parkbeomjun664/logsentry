@@ -2,7 +2,7 @@
 #  InfoGuard 직원 PC 설치 스크립트  (Windows PowerShell 5.1)
 #
 #  하는 일(한 번만 실행):
-#   ① logsentry.py 를 이 PC(내 계정 폴더)에 설치
+#   ① 본체를 이 PC(내 계정 폴더)에 infoguard.py 로 설치
 #   ② 바탕화면에 '첨부_검사함' 폴더 + 안내문 + '첨부_검사하기' 버튼
 #   ③ 로그온마다 백그라운드 지킴이(M1 백신경보·M2 첨부검문·M3 프로세스감시) 자동 실행
 #   ④ 설치 확인(미끼 두기·첨부 검사 시험)
@@ -15,7 +15,7 @@
 $ErrorActionPreference = 'Stop'
 
 function Write-Utf8NoBom([string]$Path, [string]$Text) {
-    # logsentry 는 UTF-8 로 읽는다. 메모장·PowerShell 이 붙이는 BOM 을 피해 쓴다.
+    # infoguard 는 UTF-8 로 읽는다. 메모장·PowerShell 이 붙이는 BOM 을 피해 쓴다.
     [System.IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding $false))
 }
 
@@ -41,15 +41,16 @@ $Dir = Join-Path $env:LOCALAPPDATA 'InfoGuard'
 New-Item -ItemType Directory -Force -Path $Dir | Out-Null
 Write-Host "[*] 설치 폴더: $Dir"
 
-# 2) logsentry.py 복사 (이 스크립트의 상위 또는 같은 폴더) ───────────────────
+# 2) 본체 복사 → 이 PC 에는 infoguard.py 라는 이름으로 설치 ───────────────────
+#    (원본 파일명은 logsentry.py 그대로. 설치되는 쪽만 infoguard.py 로 바꿔 넣는다.)
 $src = Join-Path $PSScriptRoot '..\logsentry.py'
 if (-not (Test-Path $src)) { $src = Join-Path $PSScriptRoot 'logsentry.py' }
 if (-not (Test-Path $src)) {
-    Write-Host "[!] logsentry.py 를 찾을 수 없습니다. 이 스크립트와 같은(또는 상위) 폴더에 두세요." -ForegroundColor Red
+    Write-Host "[!] 본체(logsentry.py) 를 찾을 수 없습니다. 이 스크립트와 같은(또는 상위) 폴더에 두세요." -ForegroundColor Red
     exit 1
 }
-Copy-Item $src (Join-Path $Dir 'logsentry.py') -Force
-Write-Host "[*] logsentry.py 설치 완료"
+Copy-Item $src (Join-Path $Dir 'infoguard.py') -Force
+Write-Host "[*] infoguard.py 설치 완료"
 
 # 3) 바탕화면 '첨부_검사함' 폴더 + 안내문 ───────────────────────────────────
 $Desktop = [Environment]::GetFolderPath('Desktop')
@@ -87,7 +88,7 @@ echo   받은 첨부를 '첨부_검사함' 폴더에 넣은 뒤,
 echo   아래 결과를 보세요.
 echo ============================================================
 echo.
-"$py" -X utf8 "$Dir\logsentry.py" --attach-check "$Inspect"
+"$py" -X utf8 "$Dir\infoguard.py" --attach-check "$Inspect"
 echo.
 echo [안내] 빨강=열지 마세요 / 주황=보낸사람 확인 / "문서로 보임"=변장없음(안전보장 아님)
 echo.
@@ -98,6 +99,7 @@ Write-Host "[*] 바탕화면 '첨부_검사함' 폴더 + '첨부_검사하기' �
 
 # 5) 이 PC 전용 설정 파일 (BOM 없이) ────────────────────────────────────────
 $cfg = [ordered]@{
+    brand    = 'InfoGuard'   # 화면·알림·검사결과에 보일 이름
     notify   = @{}   # 중앙 알림(메일)을 쓰려면 관리자가 여기에 채움 — 아니면 로그 파일에만 기록
     defender = [ordered]@{ enabled = $true; every_seconds = 60; state_dir = $Dir }
     attach   = [ordered]@{ enabled = $true; every_seconds = 15; watch_dirs = @($Downloads, $Inspect); state_dir = $Dir }
@@ -112,7 +114,7 @@ $cmdPath = Join-Path $Dir 'run-pc-guard.cmd'
 $cmdBody = @"
 @echo off
 cd /d "%~dp0"
-"$py" -X utf8 -u logsentry.py --pc-guard --config infoguard-pc.json >> infoguard-alerts.log 2>&1
+"$py" -X utf8 -u infoguard.py --pc-guard --config infoguard-pc.json >> infoguard-alerts.log 2>&1
 "@
 Write-Utf8NoBom $cmdPath $cmdBody   # cmd 는 ASCII 범위지만 BOM 없이 써야 첫 줄이 깨지지 않음
 
@@ -139,7 +141,7 @@ Write-Host "[*] 시작프로그램에 등록(로그온마다 자동 시작): $ln
 # 8) 설치 확인 ───────────────────────────────────────────────────────────────
 Write-Host ""
 Write-Host "[*] 설치 확인 — 첨부 검사 시험:" -ForegroundColor Cyan
-& $py -X utf8 (Join-Path $Dir 'logsentry.py') --attach-check $Inspect
+& $py -X utf8 (Join-Path $Dir 'infoguard.py') --attach-check $Inspect
 Start-Process -FilePath 'wscript.exe' -ArgumentList ('"{0}"' -f $vbsPath) -WorkingDirectory $Dir   # 지금 바로 지킴이 시작(로그오프 안 해도 됨)
 
 Write-Host ""
