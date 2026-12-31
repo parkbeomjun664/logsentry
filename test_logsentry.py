@@ -2932,3 +2932,123 @@ class TestAutoBlock(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestSelfIntegrity(unittest.TestCase):
+    """지킴이 자기 무결성 — 코드 지문이 바뀌면(바꿔치기) 알아챈다."""
+
+    def test_first_ok_changed_then_quiet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "infoguard.py")
+            with open(script, "wb") as f:
+                f.write(b"print(1)\n")
+            base = os.path.join(tmp, "infoguard-self.sha256")
+            self.assertEqual(logsentry.self_integrity_check(script, base)[0], "first")   # 기준 처음 기록
+            self.assertTrue(os.path.exists(base))
+            self.assertEqual(logsentry.self_integrity_check(script, base)[0], "ok")       # 안 바뀜
+            with open(script, "wb") as f:
+                f.write(b"print(2)\n")                                                    # 코드 변조
+            self.assertEqual(logsentry.self_integrity_check(script, base)[0], "changed")  # 바뀜 감지
+            self.assertEqual(logsentry.self_integrity_check(script, base)[0], "ok")       # 갱신 뒤 다시 조용
+            logsentry._set_readonly(base, False)                                          # 뒷정리(기준 파일 잠금 해제)
+
+    def test_missing_script_is_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(logsentry.self_integrity_check(os.path.join(tmp, "none.py"),
+                                                            os.path.join(tmp, "b.sha256"))[0], "error")
+
+
+class TestAttachQuarantine(unittest.TestCase):
+    """🔴 위험 첨부 자동 격리 — 삭제가 아니라 잠긴 격리함으로 '이동'."""
+
+    def test_alert_file_moved_and_locked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watch = os.path.join(tmp, "dl"); os.makedirs(watch)
+            qdir = os.path.join(tmp, "q")
+            s, errs = logsentry.attach_settings({"enabled": True, "watch_dirs": [watch],
+                                                 "quarantine": True, "quarantine_dir": qdir, "state_dir": tmp})
+            self.assertEqual(errs, [])
+            aw = logsentry.AttachWatch(s, send=lambda t: None)
+            aw.tick()                                                 # 기준선(빈 폴더)
+            bad = os.path.join(watch, "견적서.pdf.exe")
+            with open(bad, "wb") as f:
+                f.write(b"MZ\x90\x00")                                # 문서로 위장한 실행파일(🔴)
+            fresh, _ = aw.tick()
+            self.assertFalse(os.path.exists(bad))                     # 원본 폴더에서 사라짐
+            moved = os.path.join(qdir, "견적서.pdf.exe")
+            self.assertTrue(os.path.exists(moved))                    # 격리함으로 이동(삭제 아님)
+            self.assertFalse(os.stat(moved).st_mode & stat.S_IWRITE)  # 잠김(읽기전용)
+            self.assertTrue(any(k == "quarantine" for _l, k, _d in fresh))
+            logsentry._set_readonly(moved, False)                     # 뒷정리
+
+    def test_quarantine_dir_same_as_watch_is_error(self):
+        _s, errs = logsentry.attach_settings({"enabled": True, "watch_dirs": ["C:/dl"],
+                                              "quarantine": True, "quarantine_dir": "C:/dl", "state_dir": "C:/st"})
+        self.assertTrue(any("quarantine_dir" in e for e in errs))
+
+    def test_off_by_default_leaves_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watch = os.path.join(tmp, "dl"); os.makedirs(watch)
+            s, _ = logsentry.attach_settings({"enabled": True, "watch_dirs": [watch], "state_dir": tmp})
+            self.assertFalse(s["quarantine"])                         # 기본 꺼짐
+            aw = logsentry.AttachWatch(s, send=lambda t: None)
+            aw.tick()
+            bad = os.path.join(watch, "x.pdf.exe")
+            with open(bad, "wb") as f:
+                f.write(b"MZ\x90\x00")
+            aw.tick()
+            self.assertTrue(os.path.exists(bad))                      # 안 켰으면 파일 그대로(경보만)
+
+
+class TestProcStop(unittest.TestCase):
+    """수상한 프로세스 멈추기(일시정지/종료) — 기본은 경보만, 켜면 PID 를 멈춘다."""
+    NS = "http://schemas.microsoft.com/win/2004/08/events/event"
+
+    def ev4688(self, rid, data):
+        d = "".join(f"<Data Name='{k}'>{v}</Data>" for k, v in data.items())
+        return (f"<Event xmlns='{self.NS}'><System><EventID>4688</EventID>"
+                f"<TimeCreated SystemTime='2026-12-31T10:00:00.0Z'/><EventRecordID>{rid}</EventRecordID>"
+                f"<Computer>PC</Computer></System><EventData>{d}</EventData></Event>")
+
+    def test_pid_parse_hex_and_dec(self):
+        self.assertEqual(logsentry._proc_pid({"data": {"NewProcessId": "0x1a2c"}}), 0x1a2c)
+        self.assertEqual(logsentry._proc_pid({"data": {"NewProcessId": "4660"}}), 4660)
+        self.assertIsNone(logsentry._proc_pid({"data": {}}))
+
+    def test_oncatch_normalize(self):
+        self.assertEqual(logsentry.proc_settings({"on_catch": "suspend"})[0]["on_catch"], "suspend")
+        self.assertEqual(logsentry.proc_settings({"on_catch": "nuke"})[0]["on_catch"], "alert")   # 모르는 값→경보만
+        self.assertEqual(logsentry.proc_settings({})[0]["on_catch"], "alert")                     # 기본 경보만
+
+    def test_responder_none_when_alert_only(self):
+        s, _ = logsentry.proc_settings({"on_catch": "alert"})
+        self.assertIsNone(logsentry._make_proc_responder(s))
+
+    def test_responder_stops_pid_and_annotates(self):
+        s, _ = logsentry.proc_settings({"on_catch": "suspend"})
+        calls = []
+        def fake_stop(pid, mode):
+            calls.append((pid, mode)); return True, "일시정지함"
+        resp = logsentry._make_proc_responder(s, stop=fake_stop)
+        note = resp({"data": {"NewProcessId": "0x10"}})
+        self.assertEqual(calls, [(16, "suspend")])
+        self.assertIn("일시정지함", note)
+
+    def test_proc_poll_appends_stop_note_to_alert(self):
+        # 파괴 명령(섀도 삭제) 4688 → alert → responder 가 '종료함'을 줄 뒤에 붙인다
+        xml = self.ev4688(900, {"NewProcessName": "C:\\Windows\\System32\\vssadmin.exe",
+                                "ParentProcessName": "C:\\x\\cmd.exe", "NewProcessId": "0x20",
+                                "CommandLine": "vssadmin delete shadows /all /quiet"})
+        def runner(args, timeout=30):
+            return 0, xml, ""
+        stopped = []
+        def responder(evx):
+            stopped.append(logsentry._proc_pid(evx)); return "⛔ 종료함"
+        alerts, _st = logsentry.proc_poll({"bookmark": 1}, runner, responder=responder)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("섀도 복사본 삭제", alerts[0])
+        self.assertIn("종료함", alerts[0])
+        self.assertEqual(stopped, [0x20])
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

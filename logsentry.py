@@ -3022,6 +3022,32 @@ def verify_vault(folder, db, deep=True):
     return out
 
 
+def self_integrity_check(script_path, baseline_path):
+    """지킴이 자기 코드(파일) 지문을 기준과 대조 → (상태, 지문앞자리).
+    상태: "first"(기준 처음 기록) · "ok"(그대로) · "changed"(바뀜 — 갱신했거나 누가 변조) · "error".
+    changed·first 면 기준을 현재 값으로 갱신(갱신 뒤엔 다시 조용). 공격자가 지킴이 코드를 몰래 바꿔치기한 걸 사람이 보게 하는 용도."""
+    try:
+        cur = _sha256_file(script_path)
+    except OSError as e:
+        return "error", f"자기 코드를 읽지 못함: {type(e).__name__}"
+    prev = ""
+    try:
+        with open(baseline_path, encoding="ascii") as f:
+            prev = f.read().split()[0]
+    except (OSError, IndexError):
+        prev = ""
+    status = "ok" if prev == cur else ("first" if not prev else "changed")
+    if status != "ok":
+        try:
+            _set_readonly(baseline_path, False)
+            with open(baseline_path, "w", encoding="ascii") as f:
+                f.write(f"{cur}  {os.path.basename(script_path)}\n")
+            _set_readonly(baseline_path, True)          # 기준 지문도 잠가 둔다(랜섬웨어 덮어쓰기 방지)
+        except OSError:
+            pass
+    return status, cur[:12]
+
+
 def fmt_vault_msg(results):
     """verify_vault 결과(폴더별 목록)를 사람이 읽는 글로. 문제 있으면 🔴, 없으면 🟢."""
     bad = any(r["problems"] for r in results)
@@ -3876,6 +3902,8 @@ AT_DEFAULTS = {
     "zip_members": 400,        # 압축 안을 이만큼까지만 본다(이름만 읽음, 풀지 않음)
     "cooldown_minutes": 60,    # 같은 파일은 이 시간 안에 다시 안 알림
     "state_dir": "",
+    "quarantine": False,       # 🔴 위험 첨부를 '격리함'으로 자동 이동(삭제 아님)할지 — 기본 꺼짐
+    "quarantine_dir": "",      # 격리함 폴더(비우면 state_dir\격리함). 감시 폴더와 달라야 함
 }
 
 
@@ -3898,6 +3926,11 @@ def attach_settings(raw=None):
     if s.get("enabled") and not s["watch_dirs"]:
         errs.append("watch_dirs 가 비어 있음")
     s["state_dir"] = str(s.get("state_dir") or "").strip() or os.path.dirname(os.path.abspath(__file__))
+    s["quarantine"] = bool(s.get("quarantine"))
+    s["quarantine_dir"] = os.path.abspath(str(s.get("quarantine_dir") or "").strip()
+                                          or os.path.join(s["state_dir"], "격리함"))
+    if s["quarantine"] and s["quarantine_dir"] in s["watch_dirs"]:
+        errs.append("quarantine_dir 가 감시 폴더와 같음 — 격리한 파일을 또 검사하게 됨(다른 폴더로)")
     return s, errs
 
 
@@ -4008,6 +4041,24 @@ def fmt_attach_msg(items, host=""):
     return "\n".join([f"[{_BRAND}] {head}" + (f" — {host}" if host else "")] + body + tail)
 
 
+def _quarantine_file(path, qdir):
+    """위험 첨부를 격리함으로 '이동'(삭제 아님)하고 읽기전용으로 잠근다 → (성공?, 간 곳 또는 사유).
+    이름이 겹치면 덮어쓰지 않고 뒤에 번호를 붙인다. 지우는 게 아니라 옮기는 것이라 오탐이어도 되찾을 수 있다."""
+    try:
+        os.makedirs(qdir, exist_ok=True)
+        base = os.path.basename(path)
+        dest = os.path.join(qdir, base)
+        n = 1
+        while os.path.exists(dest):
+            dest = os.path.join(qdir, f"{base}.{n}")
+            n += 1
+        shutil.move(path, dest)
+        _set_readonly(dest, True)
+        return True, dest
+    except OSError as e:
+        return False, type(e).__name__
+
+
 class AttachWatch:
     """첨부 폴더를 기억해 두고 새로 생긴 파일만 검사한다. 첫 회는 기준만 잡고 조용(이미 있던 건 안 알림)."""
 
@@ -4022,6 +4073,8 @@ class AttachWatch:
         cool = st.get("cooldown") or {}
         fresh, problems = [], []
         for d in s["watch_dirs"]:
+            if s.get("quarantine") and os.path.abspath(d) == s.get("quarantine_dir"):
+                continue                          # 격리함 자체는 검사하지 않는다(무한 재검사 방지)
             snap, _trunc, err = rw_scan(d, 50000)
             if err:
                 problems.append(f"첨부 검문 {d}: {err}")
@@ -4032,6 +4085,7 @@ class AttachWatch:
                 continue
             for rel in sorted(k for k in snap if k not in base):
                 p = os.path.join(d, rel)
+                file_alert = False
                 for lv, kind, desc in self.inspect(p, max_bytes=s["max_bytes"], zip_members=s["zip_members"]):
                     key = rel + "|" + kind
                     last = cool.get(key)
@@ -4039,6 +4093,13 @@ class AttachWatch:
                         continue
                     cool[key] = now.strftime("%Y-%m-%dT%H:%M:%S")
                     fresh.append((lv, kind, desc))
+                    if lv == "alert":
+                        file_alert = True
+                if file_alert and s.get("quarantine") and os.path.exists(p):   # 🔴 면 격리함으로 이동(삭제 아님)
+                    ok, where = _quarantine_file(p, s["quarantine_dir"])
+                    fresh.append(("alert", "quarantine",
+                                  f"위 파일을 격리함으로 옮겼습니다 → {s['quarantine_dir']}" if ok
+                                  else f"격리 실패({where}) — 파일은 그대로 있으니 열지 마세요: {rel}"))
             self.seen[d] = set(snap)
         if fresh:
             host = (os.environ.get("COMPUTERNAME") or "").strip()
@@ -4086,7 +4147,9 @@ PROC_DESTROY_CMD = (
     ("부팅 복구 끄기", ("recoveryenabled no", "bootstatuspolicy ignoreallfailures")),
     ("USN 변경기록 삭제", ("usn deletejournal",)),
 )
-PROC_DEFAULTS = {"enabled": False, "every_seconds": 60, "state_dir": ""}
+PROC_DEFAULTS = {"enabled": False, "every_seconds": 60, "state_dir": "",
+                 "on_catch": "alert"}   # 수상한 프로세스를 잡으면: "alert"(경보만·기본) · "suspend"(일시정지) · "kill"(종료)
+_PROC_ONCATCH_OK = ("alert", "suspend", "kill")
 
 
 def proc_settings(raw=None):
@@ -4098,7 +4161,42 @@ def proc_settings(raw=None):
     except (TypeError, ValueError):
         errs.append("every_seconds 는 숫자여야 함")
     s["state_dir"] = str(s.get("state_dir") or "").strip() or os.path.dirname(os.path.abspath(__file__))
+    s["on_catch"] = s.get("on_catch") if s.get("on_catch") in _PROC_ONCATCH_OK else "alert"
     return s, errs
+
+
+def _proc_pid(ev):
+    """4688 의 NewProcessId(보통 16진 '0x..') → 정수 PID(없거나 이상하면 None)."""
+    raw = str((ev.get("data") or {}).get("NewProcessId") or "").strip()
+    try:
+        return int(raw, 16) if raw.lower().startswith("0x") else int(raw)
+    except (ValueError, TypeError):
+        return None
+
+
+def _stop_pid(pid, mode="suspend"):
+    """실행 중인 프로세스를 일시정지(suspend) 또는 종료(kill) → (성공?, 짧은 설명). 윈도우 전용(ctypes·표준 라이브러리).
+    ⚠ 한계: 보안 로그를 '주기로' 읽어 반응하므로, 순식간에 끝나는 명령(섀도 삭제 등)은 이미 사라진 뒤일 수 있다
+       ('이미 끝남'으로 조용히 넘어감). 오래 도는 암호화 프로그램처럼 살아 있는 동안엔 멈출 수 있다."""
+    if os.name != "nt" or not pid:
+        return False, ""
+    try:
+        import ctypes
+        PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE = 0x0800, 0x0001
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(PROCESS_SUSPEND_RESUME if mode == "suspend" else PROCESS_TERMINATE, False, int(pid))
+        if not h:
+            return False, "이미 끝났거나 권한 없음"
+        try:
+            if mode == "suspend":
+                ok = ctypes.windll.ntdll.NtSuspendProcess(h) == 0
+            else:
+                ok = bool(k32.TerminateProcess(h, 1))
+        finally:
+            k32.CloseHandle(h)
+        return (True, "일시정지함" if mode == "suspend" else "종료함") if ok else (False, "멈추기 실패")
+    except Exception:  # noqa: BLE001 — 무슨 일이 있어도 감시 자체는 멈추지 않는다
+        return False, "멈추기 시도 중 오류"
 
 
 def proc_query(after_id=None, runner=_def_run, max_events=400, since_hours=None):
@@ -4177,8 +4275,9 @@ def save_proc_state(folder, st):
     os.replace(tmp, os.path.join(folder, _PROC_STATE))
 
 
-def proc_poll(state, runner=_def_run, now=None):
-    """한 번 읽기 → (알릴 줄들, 새 상태). 첫 실행은 책갈피만 꽂고 옛 기록은 안 알림."""
+def proc_poll(state, runner=_def_run, now=None, responder=None):
+    """한 번 읽기 → (알릴 줄들, 새 상태). 첫 실행은 책갈피만 꽂고 옛 기록은 안 알림.
+    responder(ev) 가 있으면 수상한 프로세스마다 불러(일시정지·종료 등) 돌아온 짧은 설명을 경보 줄 뒤에 붙인다."""
     now = now or datetime.now()
     st = dict(state or {})
     st["last_poll"] = now.strftime("%Y-%m-%d %H:%M:%S")
@@ -4194,6 +4293,10 @@ def proc_poll(state, runner=_def_run, now=None):
     for ev in evs:
         lv, line = proc_describe(ev)
         if lv == "alert":
+            if responder:
+                note = responder(ev)
+                if note:
+                    line += f" → {note}"
             alerts.append(line)
         st["bookmark"] = max(st.get("bookmark") or 0, ev["rid"])
     if evs:
@@ -4213,10 +4316,25 @@ def proc_problem(st):
     return ""
 
 
+def _make_proc_responder(s, stop=_stop_pid):
+    """설정 on_catch 가 suspend·kill 이면 '그 프로세스를 멈추는' 콜백을 만든다(alert 면 None = 경보만)."""
+    mode = s.get("on_catch", "alert")
+    if mode not in ("suspend", "kill"):
+        return None
+
+    def respond(ev):
+        pid = _proc_pid(ev)
+        if not pid:
+            return ""
+        ok, note = stop(pid, mode)
+        return ("🧊 " if mode == "suspend" else "⛔ ") + note if note else ""
+    return respond
+
+
 def proc_check_once(s, runner=_def_run, send=None):
     send = send or (lambda text: send_notification(text) if notify_channels() else {})
     st = load_proc_state(s["state_dir"])
-    alerts, st = proc_poll(st, runner)
+    alerts, st = proc_poll(st, runner, responder=_make_proc_responder(s))
     if alerts:
         host = (st.get("host") or os.environ.get("COMPUTERNAME") or "").strip()
         send(fmt_proc_msg(alerts, host))
@@ -6627,6 +6745,20 @@ def main():
         sys.exit(1 if bad else 0)
     if a.defender_check or a.pc_guard:  # [M1] 한 번 / 계속
         load_config(a.config)
+        if a.pc_guard:                     # [자기 무결성] 지킴이가 자기 코드 지문을 기준과 대조(바꿔치기 탐지)
+            _me = os.path.abspath(__file__)
+            _base = os.path.join(os.path.dirname(_me), "infoguard-self.sha256")
+            _ist, _idig = self_integrity_check(_me, _base)
+            if _ist == "first":
+                print(f"🔐 지킴이 무결성 기준 기록({_idig}…)")
+            elif _ist == "changed":
+                msg = (f"[{_BRAND}] 🟠 지킴이 코드가 바뀌었습니다({_idig}…) — 방금 갱신한 게 맞으면 무시, "
+                       "아니라면 누가 지킴이를 바꿔치기했을 수 있으니 확인하세요.")
+                print(msg)
+                if notify_channels():
+                    send_notification(msg)
+            elif _ist == "error":
+                print("⚠ 지킴이 무결성 점검: " + _idig)
         s, errs = def_settings()
         if errs:
             print("⚠ defender 설정 오류: " + " / ".join(errs))

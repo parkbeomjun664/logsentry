@@ -122,8 +122,12 @@ $cfg = [ordered]@{
     brand    = 'InfoGuard'   # 화면·알림·검사결과에 보일 이름
     notify   = @{}   # 중앙 알림(메일)을 쓰려면 관리자가 여기에 채움 — 아니면 로그 파일에만 기록
     defender = [ordered]@{ enabled = $true; every_seconds = 60; state_dir = $Dir }
-    attach   = [ordered]@{ enabled = $true; every_seconds = 15; watch_dirs = @($Downloads, $Inspect); state_dir = $Dir }
-    proc     = [ordered]@{ enabled = $true; every_seconds = 60; state_dir = $Dir }
+    # 첨부 검문 — quarantine=true: 🔴 위험 첨부를 '첨부_격리함'으로 자동 이동(삭제 아님·잠가 둠, 되찾을 수 있음)
+    attach   = [ordered]@{ enabled = $true; every_seconds = 15; watch_dirs = @($Downloads, $Inspect); state_dir = $Dir;
+                           quarantine = $true; quarantine_dir = (Join-Path $Desktop '첨부_격리함') }
+    # 프로세스 감시 — on_catch: 'alert'(경보만·기본) / 'suspend'(수상한 프로그램 일시정지) / 'kill'(종료).
+    #   suspend·kill 은 켜면 자동으로 멈춤 — 오래 도는 암호화 프로그램엔 효과, 순식간 명령엔 이미 늦을 수 있음(백업이 최종 보루).
+    proc     = [ordered]@{ enabled = $true; every_seconds = 60; state_dir = $Dir; on_catch = 'alert' }
     # [자체 감시] 지킴이가 꺼지면(공격자가 끄거나 PC 꺼짐) 외부 서비스가 알리게 하는 '죽은 사람 스위치'.
     #   url 을 비워 두면 꺼짐. PC 마다 healthchecks.io 등에서 만든 '고유 주소'를 넣으세요(관리자가 채움).
     heartbeat = [ordered]@{ url = ''; every_minutes = 5 }
