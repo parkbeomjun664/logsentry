@@ -11,3 +11,6 @@ infoguard-defender.json
 infoguard-ransom.json
 infoguard-attach.json
 infoguard-proc.json
+
+# 배포 꾸러미 빌드 결과물(동봉 파이썬 바이너리 22MB — 깃에 올리지 않음)
+dist/

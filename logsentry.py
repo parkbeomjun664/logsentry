@@ -28,6 +28,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -2811,6 +2812,7 @@ DBB_DEFAULTS = {
     "max_age_hours": 30,       # 마지막 성공이 이보다 오래되면 신호등에 '문제'
     "timeout_minutes": 30,     # pg_dump 최대 대기
     "exclude_table_data": [],  # 구조는 남기고 '내용'만 뺄 표(예: API 키가 든 설정 표) — 서버 밖 사본에 비밀이 실려 나가지 않게
+    "lock_readonly": True,     # 백업을 쓴 뒤 '읽기전용'으로 잠근다 — 흔한 랜섬웨어의 덮어쓰기(암호화)를 막는다. 회전으로 지울 때만 잠깐 푼다
 }
 
 
@@ -2838,6 +2840,7 @@ def dbb_settings(raw=None):
         errs.append("exclude_table_data 는 표 이름 목록(영문·숫자·_ , '스키마.표' 형식)")
         ex = []
     s["exclude_table_data"] = [str(t) for t in ex]
+    s["lock_readonly"] = bool(s.get("lock_readonly", True))
     if s.get("keep", 0) < 1:
         errs.append("keep 은 1 이상(최소 1개는 남겨야 함)")
     try:
@@ -2883,6 +2886,92 @@ def _sha256_file(path):
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _set_readonly(path, on):
+    """백업 파일을 읽기전용으로 잠그거나(on=True) 푼다(on=False).
+    윈도우에선 '읽기전용' 특성이 켜지면 평범한 덮어쓰기·삭제가 막힌다(흔한 랜섬웨어의 암호화 차단).
+    ※ 관리자 권한을 쥔 공격자는 특성을 풀 수 있다 — '벽'이 아니라 '문턱'이다(진짜 불변은 오프라인·WORM 매체)."""
+    try:
+        cur = stat.S_IMODE(os.stat(path).st_mode)
+        if on:
+            os.chmod(path, cur & ~stat.S_IWRITE)            # 쓰기 권한 제거 → 읽기전용
+        else:
+            os.chmod(path, cur | stat.S_IWRITE)             # 쓰기 권한 복구
+        return True
+    except OSError:
+        return False
+
+
+def _lock_pair(dump_path, sha_path, on):
+    """덤프와 그 지문 파일을 함께 잠그거나 푼다."""
+    a = _set_readonly(dump_path, on)
+    b = _set_readonly(sha_path, on) if os.path.exists(sha_path) else True
+    return a and b
+
+
+def verify_vault(folder, db, deep=True):
+    """보관된 백업들이 '그대로'인지 점검 → dict(checked, ok, locked, problems[]).
+    랜섬웨어·사람이 백업 자체를 건드렸는지(암호화·삭제·잠금해제) 지문으로 잡아낸다.
+    deep=True 면 파일을 다시 읽어 지문을 재계산(느리지만 확실), False 면 존재·크기만 본다."""
+    out = {"folder": folder, "checked": 0, "ok": 0, "locked": 0, "problems": []}
+    pat = _dbb_pattern(db)
+    try:
+        names = sorted(n for n in os.listdir(folder) if pat.match(n))
+    except OSError as e:
+        out["problems"].append(f"폴더를 읽지 못함: {type(e).__name__}")
+        return out
+    for n in names:
+        out["checked"] += 1
+        p = os.path.join(folder, n)
+        shap = p + ".sha256"
+        # 읽기전용으로 잠겨 있나(랜섬웨어가 풀었거나 애초에 안 잠갔으면 경고)
+        try:
+            if not (os.stat(p).st_mode & stat.S_IWRITE):
+                out["locked"] += 1
+            else:
+                out["problems"].append(f"{n}: 잠금 풀림(읽기전용 아님) — 덮어쓰기에 노출")
+        except OSError:
+            pass
+        if not os.path.exists(shap):
+            out["problems"].append(f"{n}: 지문 파일(.sha256) 없음 — 대조 불가")
+            continue
+        try:
+            with open(shap, encoding="ascii") as f:
+                recorded = f.read().split()[0]
+        except (OSError, IndexError):
+            out["problems"].append(f"{n}: 지문 파일을 읽지 못함")
+            continue
+        if deep:
+            try:
+                actual = _sha256_file(p)
+            except OSError as e:
+                out["problems"].append(f"{n}: 파일을 읽지 못함({type(e).__name__}) — 사라졌거나 손상")
+                continue
+            if actual != recorded:
+                out["problems"].append(f"{n}: 지문 불일치 — 백업이 바뀌었음(암호화·손상 의심)")
+                continue
+        out["ok"] += 1
+    # 지문(.sha256)만 남고 덤프가 사라진 것 — 통째 삭제(랜섬웨어가 지우는 수법)
+    try:
+        shas = [n for n in os.listdir(folder) if n.endswith(".dump.sha256") and pat.match(n[:-7])]
+    except OSError:
+        shas = []
+    for sn in shas:
+        if not os.path.exists(os.path.join(folder, sn[:-7])):
+            out["problems"].append(f"{sn[:-7]}: 백업이 사라짐(지문만 남음) — 삭제·랜섬웨어 의심")
+    return out
+
+
+def fmt_vault_msg(results):
+    """verify_vault 결과(폴더별 목록)를 사람이 읽는 글로. 문제 있으면 🔴, 없으면 🟢."""
+    bad = any(r["problems"] for r in results)
+    lines = [f"[{_BRAND}] {'🔴 백업 금고 점검 — 문제 발견' if bad else '🟢 백업 금고 정상'}"]
+    for r in results:
+        lines.append(f"· {r['folder']} — {r['ok']}/{r['checked']}개 정상, 잠김 {r['locked']}개")
+        for pb in r["problems"]:
+            lines.append(f"   ⚠ {pb}")
+    return "\n".join(lines)
 
 
 def _dbb_pattern(db):
@@ -2952,26 +3041,35 @@ def rotate_dumps(folder, db, keep, keep_monthly=0):
         if n in monthly:
             continue
         for f in (n, n + ".sha256"):
+            fp = os.path.join(folder, f)
             try:
-                os.remove(os.path.join(folder, f))
+                _set_readonly(fp, False)                  # 잠가 둔 백업을 지우려면 먼저 읽기전용을 푼다(윈도우)
+                os.remove(fp)
             except OSError:
                 pass
         removed.append(n)
     return removed
 
 
-def _copy_verified(src, dest_dir, sha):
-    """서버 밖 폴더로 복사 → 복사본 지문까지 같아야 성공. (성공?, 설명)"""
+def _copy_verified(src, dest_dir, sha, lock=True):
+    """서버 밖 폴더로 복사 → 복사본 지문까지 같아야 성공. (성공?, 설명)
+    lock=True 면 복사·지문 파일을 읽기전용으로 잠근다(랜섬웨어가 서버 밖 사본까지 암호화하는 것 대비)."""
     os.makedirs(dest_dir, exist_ok=True)
     name = os.path.basename(src)
     part = os.path.join(dest_dir, name + ".part")
+    final = os.path.join(dest_dir, name)
+    shap = final + ".sha256"
+    _set_readonly(final, False)                           # 어제 잠가 둔 같은 이름이 있으면 먼저 풀어 덮어쓸 수 있게(보통은 이름이 달라 없음)
     shutil.copyfile(src, part)
     if _sha256_file(part) != sha:
         os.remove(part)
         return False, "복사본 지문이 원본과 다름(복사 중 손상)"
-    os.replace(part, os.path.join(dest_dir, name))
-    with open(os.path.join(dest_dir, name + ".sha256"), "w", encoding="ascii") as f:
+    os.replace(part, final)
+    _set_readonly(shap, False)
+    with open(shap, "w", encoding="ascii") as f:
         f.write(f"{sha}  {name}\n")
+    if lock:
+        _lock_pair(final, shap, True)
     return True, "복사·지문 일치"
 
 
@@ -2992,7 +3090,7 @@ def db_backup_once(raw=None, runner=_dbb_run, now=None, disk_free=None):
     """한 번 백업 → 결과 dict(status: ok|warn|fail, problem, notes, file, bytes, tables, sha256, offsite, removed)."""
     now = now or datetime.now()
     res = {"at": now.isoformat(timespec="seconds"), "status": "fail", "problem": "", "notes": [],
-           "file": "", "bytes": 0, "tables": 0, "sha256": "", "offsite": "", "removed": 0}
+           "file": "", "bytes": 0, "tables": 0, "sha256": "", "offsite": "", "removed": 0, "locked": False}
     s, errs = dbb_settings(raw)
     if errs:
         res["problem"] = "설정 오류: " + " / ".join(errs)
@@ -3040,6 +3138,8 @@ def db_backup_once(raw=None, runner=_dbb_run, now=None, disk_free=None):
         with open(dest + ".sha256", "w", encoding="ascii") as f:
             f.write(f"{sha}  {name}\n")
         res.update(file=dest, bytes=os.path.getsize(dest), tables=tables, sha256=sha)
+        if s["lock_readonly"]:
+            res["locked"] = _lock_pair(dest, dest + ".sha256", True)   # 쓴 직후 읽기전용으로 잠금(덮어쓰기 방지)
         # 지난 성공과 비교 — 크게 줄었으면 데이터가 지워진 뒤일 수 있다
         pb, pt = int(prev.get("bytes") or 0), int(prev.get("tables") or 0)
         if pb and res["bytes"] < pb * s["shrink_warn"]:
@@ -3049,7 +3149,7 @@ def db_backup_once(raw=None, runner=_dbb_run, now=None, disk_free=None):
         # 서버 밖 사본 — 같은 서버에만 있으면 랜섬웨어가 함께 잠근다
         if s["offsite_dir"]:
             try:
-                ok_copy, detail = _copy_verified(dest, s["offsite_dir"], sha)
+                ok_copy, detail = _copy_verified(dest, s["offsite_dir"], sha, lock=s["lock_readonly"])
             except OSError as e:
                 ok_copy, detail = False, f"서버 밖 폴더에 쓰지 못함: {type(e).__name__}"
             res["offsite"] = "ok" if ok_copy else "fail"
@@ -6324,6 +6424,8 @@ def main():
                    help="설정 파일의 알림 채널로 시험 메시지를 보내고 결과만 보여준 뒤 끝낸다")
     p.add_argument("--db-backup", action="store_true",
                    help="설정 db_backup 대로 업무 DB 를 지금 한 번 백업·검사하고 결과를 보여준 뒤 끝낸다")
+    p.add_argument("--verify-vault", action="store_true",
+                   help="[R0] 보관된 DB 백업들이 그대로인지(지문 대조·잠금 확인) 점검하고 결과를 보여준 뒤 끝낸다")
     p.add_argument("--defender-check", action="store_true",
                    help="[M1] Defender 새 기록을 한 번 읽어 알림까지 보내고 끝낸다(첫 실행은 책갈피만 꽂음)")
     p.add_argument("--defender-recent", type=int, nargs="?", const=24, metavar="HOURS",
@@ -6356,6 +6458,17 @@ def main():
         if res["removed"]:
             print(f"  (오래된 자동 백업 {res['removed']}개 정리)")
         sys.exit(1 if res["status"] == "fail" else 0)
+    if a.verify_vault:            # [R0] 보관된 백업이 그대로인지 점검(지문 대조·잠금 확인)
+        load_config(a.config)
+        s, errs = dbb_settings()
+        if errs:
+            print("설정 오류: " + " / ".join(errs))
+            sys.exit(1)
+        results = [verify_vault(s["dir"], s["database"])]
+        if s["offsite_dir"]:
+            results.append(verify_vault(s["offsite_dir"], s["database"]))
+        print(fmt_vault_msg(results))
+        sys.exit(1 if any(r["problems"] for r in results) else 0)
     if a.defender_recent is not None:   # [M1] 보기만
         evs, err = def_query(since_hours=a.defender_recent)
         if err:

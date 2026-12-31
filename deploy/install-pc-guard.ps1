@@ -11,7 +11,14 @@
 #  ※ M3(프로세스 감시)만은 '프로세스 만들기 감사(4688)' 정책 + 관리자 권한이 있어야 실제로 봅니다.
 #     없어도 M1·M2 는 정상 동작합니다.
 #  실행:  PowerShell 에서  powershell -ExecutionPolicy Bypass -File .\install-pc-guard.ps1
+#
+#  -BundledPythonDir <폴더> 를 주면 그 안의 '설치 없이 쓰는 파이썬'(embeddable)을
+#  설치 폴더로 복사해 씁니다 → 직원 PC 에 파이썬을 따로 안 깔아도 됩니다.
+#  (안 주면 예전처럼 이 PC 에 설치된 파이썬을 찾습니다.)
 # ────────────────────────────────────────────────────────────────────────────
+param(
+    [string]$BundledPythonDir
+)
 $ErrorActionPreference = 'Stop'
 
 function Write-Utf8NoBom([string]$Path, [string]$Text) {
@@ -22,31 +29,44 @@ function Write-Utf8NoBom([string]$Path, [string]$Text) {
 Write-Host ""
 Write-Host "=== InfoGuard 직원 PC 지킴이 설치 ===" -ForegroundColor Cyan
 
-# 0) 파이썬 찾기 ─────────────────────────────────────────────────────────────
-$py = $null
-foreach ($c in @('python', 'py', 'python3')) {
-    $cmd = Get-Command $c -ErrorAction SilentlyContinue
-    if ($cmd) { $py = $cmd.Source; break }
-}
-if (-not $py) {
-    Write-Host "[!] 파이썬이 없습니다." -ForegroundColor Red
-    Write-Host "    https://www.python.org/downloads/ 에서 설치하세요('Add python.exe to PATH' 체크)." -ForegroundColor Red
-    Write-Host "    설치 후 이 스크립트를 다시 실행하면 됩니다." -ForegroundColor Red
-    exit 1
-}
-Write-Host "[*] 파이썬 찾음: $py"
-
 # 1) 설치 폴더 (내 계정 전용) ────────────────────────────────────────────────
 $Dir = Join-Path $env:LOCALAPPDATA 'InfoGuard'
 New-Item -ItemType Directory -Force -Path $Dir | Out-Null
 Write-Host "[*] 설치 폴더: $Dir"
 
+# 0) 파이썬 결정 — 동봉판 우선, 없으면 이 PC 에 설치된 것 ──────────────────────
+$py = $null
+if ($BundledPythonDir -and (Test-Path (Join-Path $BundledPythonDir 'python.exe'))) {
+    # 꾸러미에 들어온 '설치 없이 쓰는 파이썬' 을 설치 폴더로 통째 복사 → 자급자족
+    $dest = Join-Path $Dir 'python'
+    if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+    Copy-Item $BundledPythonDir $dest -Recurse -Force
+    $py = Join-Path $dest 'python.exe'
+    Write-Host "[*] 동봉 파이썬 설치(직원 PC 에 파이썬 설치 불필요): $py"
+}
+else {
+    foreach ($c in @('python', 'py', 'python3')) {
+        $cmd = Get-Command $c -ErrorAction SilentlyContinue
+        if ($cmd) { $py = $cmd.Source; break }
+    }
+    if (-not $py) {
+        Write-Host "[!] 파이썬이 없습니다." -ForegroundColor Red
+        Write-Host "    https://www.python.org/downloads/ 에서 설치하세요('Add python.exe to PATH' 체크)." -ForegroundColor Red
+        Write-Host "    설치 후 이 스크립트를 다시 실행하면 됩니다." -ForegroundColor Red
+        exit 1
+    }
+    Write-Host "[*] 파이썬 찾음(이 PC 에 설치된 것): $py"
+}
+
 # 2) 본체 복사 → 이 PC 에는 infoguard.py 라는 이름으로 설치 ───────────────────
 #    (원본 파일명은 logsentry.py 그대로. 설치되는 쪽만 infoguard.py 로 바꿔 넣는다.)
-$src = Join-Path $PSScriptRoot '..\logsentry.py'
-if (-not (Test-Path $src)) { $src = Join-Path $PSScriptRoot 'logsentry.py' }
-if (-not (Test-Path $src)) {
-    Write-Host "[!] 본체(logsentry.py) 를 찾을 수 없습니다. 이 스크립트와 같은(또는 상위) 폴더에 두세요." -ForegroundColor Red
+$src = $null
+foreach ($cand in @('infoguard.py', 'logsentry.py', '..\logsentry.py', '..\infoguard.py')) {
+    $p = Join-Path $PSScriptRoot $cand
+    if (Test-Path $p) { $src = $p; break }
+}
+if (-not $src) {
+    Write-Host "[!] 본체(infoguard.py/logsentry.py) 를 찾을 수 없습니다. 이 스크립트와 같은(또는 상위) 폴더에 두세요." -ForegroundColor Red
     exit 1
 }
 Copy-Item $src (Join-Path $Dir 'infoguard.py') -Force

@@ -8,6 +8,7 @@
 import json
 import os
 import sqlite3
+import stat
 import tempfile
 import time
 import unittest
@@ -2279,6 +2280,55 @@ class TestDbBackup(unittest.TestCase):
         off, _ = logsentry.dbb_settings(dict(self.cfg, enabled=False))
         self.assertFalse(logsentry.dbb_due(datetime(2026, 12, 21, 9, 0), off, {}))   # 기본 꺼짐
         self.assertEqual(logsentry.dbb_problem(off, fail, datetime(2026, 12, 22)), "")
+
+    def test_backup_files_locked_readonly(self):
+        # 백업을 쓴 뒤 '읽기전용'으로 잠가 흔한 랜섬웨어의 덮어쓰기(암호화)를 막는다
+        r = self.run_once(datetime(2026, 12, 21, 2, 30))
+        self.assertEqual(r["status"], "ok", r)
+        self.assertTrue(r["locked"])
+        for d in (self.dir, self.off):                        # 이 서버 + 서버 밖 사본 둘 다, 지문 파일까지
+            for suffix in ("", ".sha256"):
+                p = os.path.join(d, "infoguard-mesdb-20261221-023000.dump" + suffix)
+                self.assertFalse(os.stat(p).st_mode & stat.S_IWRITE, p)   # 쓰기 불가 = 잠김
+        locked = os.path.join(self.dir, "infoguard-mesdb-20261221-023000.dump")
+        with self.assertRaises(PermissionError):              # 잠긴 백업은 덮어쓰기(암호화)가 막힘
+            open(locked, "wb").close()
+
+    def test_rotation_deletes_even_locked_backups(self):
+        for d in range(1, 6):                                 # 같은 달 5일치, keep=3
+            self.run_once(datetime(2026, 12, d, 2, 30))
+        names = sorted(f for f in os.listdir(self.dir) if f.endswith(".dump"))
+        self.assertLess(len(names), 5)                        # 잠겨 있어도 옛 백업이 회전으로 지워짐
+        self.assertNotIn("infoguard-mesdb-20261202-023000.dump", names)
+        for n in names:                                       # 남은 것들은 여전히 잠겨 있다
+            self.assertFalse(os.stat(os.path.join(self.dir, n)).st_mode & stat.S_IWRITE)
+
+    def test_verify_vault_detects_tamper_and_delete(self):
+        self.run_once(datetime(2026, 12, 20, 2, 30))
+        self.run_once(datetime(2026, 12, 21, 2, 30))
+        v = logsentry.verify_vault(self.dir, "mesdb")         # 정상
+        self.assertEqual(v["problems"], [], v)
+        self.assertEqual((v["ok"], v["locked"]), (v["checked"], v["checked"]))
+        target = os.path.join(self.dir, "infoguard-mesdb-20261221-023000.dump")
+        logsentry._set_readonly(target, False)                # 랜섬웨어가 잠금 풀고
+        with open(target, "wb") as f:
+            f.write(b"ENCRYPTED-BY-RANSOMWARE")               # 내용을 바꿈(암호화 흉내)
+        v = logsentry.verify_vault(self.dir, "mesdb")
+        self.assertTrue(any("지문 불일치" in p for p in v["problems"]))
+        self.assertTrue(any("잠금 풀림" in p for p in v["problems"]))
+        self.assertIn("🔴", logsentry.fmt_vault_msg([v]))
+        os.remove(target)                                     # 통째 삭제(지문만 남음)
+        v = logsentry.verify_vault(self.dir, "mesdb")
+        self.assertTrue(any("사라짐" in p for p in v["problems"]))
+
+    def test_lock_can_be_disabled(self):
+        r = self.run_once(datetime(2026, 12, 21, 2, 30), lock_readonly=False)
+        self.assertEqual(r["status"], "ok")
+        self.assertFalse(r["locked"])
+        p = os.path.join(self.dir, "infoguard-mesdb-20261221-023000.dump")
+        self.assertTrue(os.stat(p).st_mode & stat.S_IWRITE)   # 쓰기 가능(안 잠금)
+        v = logsentry.verify_vault(self.dir, "mesdb")
+        self.assertTrue(any("잠금 풀림" in x for x in v["problems"]))   # 금고 점검이 '안 잠김'을 경고
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
