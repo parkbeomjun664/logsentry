@@ -1867,6 +1867,17 @@ class TestHeartbeat(unittest.TestCase):
         self.assertIn("생존 신호 전송 실패", hb.problem())
         self.assertNotIn("abc", hb.problem())                      # 주소(비밀)는 문구에 안 섞임
 
+    def test_pc_guard_always_alive_mode(self):
+        # PC 지킴이는 last_scan 자리에 now 를 넣어, 루프가 도는 한 매 주기 '살아있음'을 보낸다
+        # (로그를 읽지 않는 PC 쪽에선 '멈춤(stale)'이 뜨면 안 되고, 꺼지면 외부가 신호 끊김으로 알린다)
+        hb = self.mk(every=5)
+        t = 10000.0
+        self.assertEqual(hb.tick(t, t), "ok")                      # 첫 신호 — now==now 라 항상 신선
+        self.assertIsNone(hb.tick(t + 60, t + 60))                 # 5분 안 됨 → 안 보냄
+        self.assertIsNone(hb.tick(t + 301, t + 301))               # 보냈지만 상태 그대로 → None(실제론 전송)
+        self.assertEqual(len(self.sent), 2)                        # 두 번 전송, stale 한 번도 없음
+        self.assertEqual(hb.problem(), "")                         # PC 지킴이 모드에선 '멈춤' 경고가 안 뜬다
+
     def test_config_string_or_dict(self):
         for cfgv, want in (("https://hc-ping.com/x", {"url": "https://hc-ping.com/x"}),
                            ({"url": "https://hc-ping.com/y", "every_minutes": 3},

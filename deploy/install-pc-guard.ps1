@@ -124,6 +124,9 @@ $cfg = [ordered]@{
     defender = [ordered]@{ enabled = $true; every_seconds = 60; state_dir = $Dir }
     attach   = [ordered]@{ enabled = $true; every_seconds = 15; watch_dirs = @($Downloads, $Inspect); state_dir = $Dir }
     proc     = [ordered]@{ enabled = $true; every_seconds = 60; state_dir = $Dir }
+    # [자체 감시] 지킴이가 꺼지면(공격자가 끄거나 PC 꺼짐) 외부 서비스가 알리게 하는 '죽은 사람 스위치'.
+    #   url 을 비워 두면 꺼짐. PC 마다 healthchecks.io 등에서 만든 '고유 주소'를 넣으세요(관리자가 채움).
+    heartbeat = [ordered]@{ url = ''; every_minutes = 5 }
 }
 $cfgPath = Join-Path $Dir 'infoguard-pc.json'
 Write-Utf8NoBom $cfgPath ($cfg | ConvertTo-Json -Depth 6)

@@ -6559,6 +6559,17 @@ def main():
                          + ([rw_s["every_seconds"]] if rw else [])
                          + ([pr_s2["every_seconds"]] if pr_on2 else []))
         last_pr_problem = last_def_problem = ""   # 같은 '문제'는 바뀔 때만 알려 로그 도배를 막는다
+        # [자체 감시 — 죽은 사람 스위치] 공격자가 지킴이를 먼저 끄거나 PC 가 꺼지면 스스로 못 알린다.
+        #   외부 생존신호 서비스(healthchecks.io 등)에 몇 분마다 신호를 보내고, 끊기면 '그쪽에서' 알린다.
+        #   서버 heartbeat 와 같은 장치를 PC 마다 하나씩. 루프가 도는 한 살아있음(last_scan 자리에 now 를 넣어 항상 '신선').
+        pc_hb = Heartbeat(_HEARTBEAT.get("url"), _HEARTBEAT.get("every_minutes", 5)) if a.pc_guard else None
+        if a.pc_guard:
+            if pc_hb.on:
+                print(f"💓 생존 신호 켜짐: {pc_hb.host()} ({_HEARTBEAT.get('every_minutes', 5)}분마다) — "
+                      "지킴이가 꺼지면 외부 서비스가 알립니다")
+            else:
+                print("ℹ 생존 신호 꺼짐(설정 heartbeat.url 없음) — 지킴이가 꺼져도 자동 통보가 없습니다. "
+                      "권장: PC 마다 생존신호 주소를 넣으세요")
         while True:
             if rw and time.time() - last_rw >= rw_s["every_seconds"]:
                 last_rw = time.time()
@@ -6597,6 +6608,12 @@ def main():
             if a.defender_check:
                 print(f"책갈피 {st.get('bookmark')} · 바로 알림 {len(alerts)}건 · 감사 모아둠 {len(st.get('pending_watch') or [])}건")
                 sys.exit(1 if st.get("error") else 0)
+            if pc_hb:                              # 루프가 한 바퀴 돌 때마다 '살아있음' 신호(끊기면 외부가 알림)
+                hb_change = pc_hb.tick(time.time(), time.time())
+                if hb_change:
+                    print({"ok": f"💓 생존 신호 전송 정상({pc_hb.host()})",
+                           "fail": "⚠ 생존 신호 전송 실패 — 인터넷·주소 확인(다음 차례에 다시)",
+                           "stale": ""}[hb_change])
             try:
                 time.sleep(loop_sleep)
             except KeyboardInterrupt:
