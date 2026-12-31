@@ -123,7 +123,7 @@ def load_config(path):
     코드를 고치지 않고 회사마다 탐침 경로·도구 지문·신뢰 IP·문턱을 바꾸게 한다.
     파일이 없거나 읽기 실패하면 조용히 기본값을 쓴다(도구가 멈추지 않게).
     """
-    global _TOOL_UA, _PROBE_PATHS, _AI_PROBE_PATHS, _HONEY_PATHS, _SKIP, _TRUSTED_IPS, _AUTH_STATUSES, _AUTH_PATHS, _SUSPICIOUS_HEADERS, _BRAND, _BRAND_LOGO, _IP_LOOKUP, _SECRET_PATHS, _NOTIFY, _HEALTH, _SHOW_INTERNAL, _BACKUP, _HEARTBEAT, _DB_BACKUP, _DEFENDER, _RANSOM, _ATTACH, _PROC
+    global _TOOL_UA, _PROBE_PATHS, _AI_PROBE_PATHS, _HONEY_PATHS, _SKIP, _TRUSTED_IPS, _AUTH_STATUSES, _AUTH_PATHS, _SUSPICIOUS_HEADERS, _BRAND, _BRAND_LOGO, _IP_LOOKUP, _SECRET_PATHS, _NOTIFY, _HEALTH, _SHOW_INTERNAL, _BACKUP, _HEARTBEAT, _AUTO_BLOCK, _DB_BACKUP, _DEFENDER, _RANSOM, _ATTACH, _PROC
     thresholds = dict(DEFAULT_THRESHOLDS)
     thresholds["webhook"] = ""   # 알림 웹훅 주소(선택) — 설정 파일로 덮어씀
     if not path or not os.path.exists(path):
@@ -188,6 +188,8 @@ def load_config(path):
         _HEARTBEAT = {"url": cfg["heartbeat"]}
     elif isinstance(cfg.get("heartbeat"), dict):
         _HEARTBEAT = dict(cfg["heartbeat"])
+    if isinstance(cfg.get("auto_block"), dict):      # 고신뢰 사고(미끼·비밀경로) 자동 차단(기본 꺼짐)
+        _AUTO_BLOCK = dict(cfg["auto_block"])
     if "webhook" in cfg:
         thresholds["webhook"] = cfg["webhook"]
     thresholds.update(cfg.get("thresholds", {}))
@@ -1953,6 +1955,62 @@ def store_incidents(conn, incidents):
     return fresh
 
 
+# ── 고신뢰 사고 자동 차단 — '경보만' 에서 한 발 더: 오탐 거의 없는 신호만 스스로 즉시 막는다 ──────────
+#   원칙: 정상 사용자는 절대 안 하는 행동(미끼 주소 접근·비밀경로 실제 열림)만. login·집계(과속·분산)는 자동 차단 안 함.
+#   안전장치: 신뢰 IP 절대 제외 · (설정 시)사내 IP 제외 · 임시 차단(N분 뒤 자동 해제, 되돌리기 쉬움) · 기본 꺼짐.
+AUTO_BLOCK_DEFAULTS = {
+    "enabled": False,                    # 기본 꺼짐 — 켜는 건 운영자 판단
+    "on_types": ["honey", "exposure"],   # 자동 차단할 사고 유형(미끼 접근 · 비밀경로 실제 열림)
+    "ttl_minutes": 60,                   # N분 뒤 스스로 풀림(오발동도 저절로 복구). 0=수동 해제까지 유지
+    "scope": "ip",                       # "ip" 또는 "subnet"(/24 — IP 바꿔가며 올 때)
+    "skip_private": True,                # 사내(사설) IP 는 자동 차단 안 하고 경보만(감염 직원 PC 일 수 있어 사람이 판단)
+}
+_AUTO_BLOCK_TYPES_OK = ("honey", "exposure", "attack_ok")   # 자동 차단을 허용하는 '고신뢰' 유형만
+
+
+def auto_block_settings(raw=None):
+    """설정을 기본값과 합치고 안전하게 정규화. 허용되지 않은 유형(login 등)은 조용히 버린다."""
+    s = dict(AUTO_BLOCK_DEFAULTS)
+    s.update(raw if isinstance(raw, dict) else (_AUTO_BLOCK or {}))
+    s["enabled"] = bool(s.get("enabled"))
+    s["skip_private"] = bool(s.get("skip_private", True))
+    s["scope"] = "subnet" if s.get("scope") == "subnet" else "ip"
+    try:
+        s["ttl_minutes"] = max(0, int(s["ttl_minutes"]))
+    except (TypeError, ValueError):
+        s["ttl_minutes"] = 60
+    types = s.get("on_types") if isinstance(s.get("on_types"), list) else []
+    s["on_types"] = [t for t in (str(x) for x in types) if t in _AUTO_BLOCK_TYPES_OK]   # 고신뢰만
+    return s
+
+
+def auto_block_pick(incidents, s, trusted=None, blocked=None):
+    """새 사고 목록 → 자동 차단할 대상 [{ip, scope, type, reason}]. 안전 규칙을 모두 통과한 것만.
+    통과 조건: 켜짐 · 유형이 고신뢰(on_types) · 공인 IP · 신뢰 IP 아님 · (설정 시)사내 아님 · 형식 OK · 아직 안 막힘 · 한 IP 한 번."""
+    if not s.get("enabled") or not s.get("on_types"):
+        return []
+    trusted = trusted or _is_trusted
+    blocked = blocked or set()
+    picks, seen = [], set()
+    for inc in incidents:
+        ip, typ = inc.get("ip", ""), inc.get("type", "")
+        if typ not in s["on_types"]:
+            continue
+        if _block_refusal(ip):                       # 형식·자기자신(127.x 등)
+            continue
+        if trusted(ip):                              # 신뢰 IP 는 절대 안 막음
+            continue
+        if s["skip_private"] and _is_private(ip):    # 사내 IP 는 경보만(사람 판단)
+            continue
+        _t, _r, key = _target_rule(ip, s["scope"])
+        if key in seen or key in blocked or ip in blocked:   # 이미 뽑았거나 이미 막힌 대상(대역이면 /24 단위로 한 번만)
+            continue
+        seen.add(key)
+        picks.append({"ip": ip, "scope": s["scope"], "type": typ,
+                      "reason": f"자동 차단 — {_INCIDENT_TITLE.get(typ, typ)}"})
+    return picks
+
+
 def load_incidents(conn, open_only=True, limit=100):
     q = "SELECT data, ack, ack_at, found_at FROM incident"
     if open_only:
@@ -2237,6 +2295,7 @@ _NOTIFY = {}          # 설정 "notify": {"telegram": {...}, "email": {...}, "we
 _HEALTH = {}          # 설정 "health": {"urls": [...], "interval": 300, "fail_after": 2, "log_stall_minutes": 90}
 _BACKUP = {}          # 설정 "backup": {"dir": ..., "keep": 14, "every_hours": 24, "enabled": true}
 _HEARTBEAT = {}       # 설정 "heartbeat": {"url": "https://hc-ping.com/…", "every_minutes": 5} — 외부 생존 신호
+_AUTO_BLOCK = {}      # 설정 "auto_block": {"enabled": false, "on_types": ["honey","exposure"], "ttl_minutes": 60, "scope": "ip", "skip_private": true}
 _HEALTH_UA = "InfoGuard-health/1.0"     # 도구 지문(curl·python-urllib 등)에 안 걸리는 이름 — 감시 요청이 공격으로 안 잡히게
 _TG_TOKEN_RE = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{20,}$")
 
@@ -6007,6 +6066,12 @@ def run_dashboard(a):
         bk_every = max(1, int(_bk.get("every_hours", 24))) * 3600
         bk_keep = int(_bk.get("keep", 14))
         last_backup_ts = 0.0
+        # [자동 차단] 오탐이 거의 없는 고신뢰 사고(미끼 접근·비밀경로 열림)만 스스로 즉시 차단(기본 꺼짐)
+        ab_s = auto_block_settings()
+        if ab_s["enabled"]:
+            _ttl = f"{ab_s['ttl_minutes']}분 뒤 자동 해제" if ab_s["ttl_minutes"] else "수동 해제까지 유지"
+            print(f"🚫 자동 차단 켜짐: {', '.join(ab_s['on_types']) or '(유형 없음)'} → "
+                  f"{'사내 IP 제외 · ' if ab_s['skip_private'] else ''}즉시 차단({_ttl})")
         # [R0] 업무 DB 매일 자동 백업 — 설정이 잘못됐으면 켜지 않고 이유를 신호등에 띄운다
         dbb_s, dbb_errs = dbb_settings()
         dbb_on = bool(dbb_s.get("enabled")) and not dbb_errs
@@ -6067,6 +6132,30 @@ def run_dashboard(a):
                         send_notification(fmt_incident_msg(inc, ipcache, lk, dash_local), link=lk)
                     if len(recent) > 5:
                         send_notification(f"[{_BRAND}] 🔴 사고 의심 {len(recent) - 5}건 더 — 상황판에서 확인해 주세요")
+                if ab_s["enabled"] and fresh:          # 고신뢰 사고는 사람을 기다리지 않고 바로 막는다
+                    with lock:
+                        blocked_now = set(state["blocked"])
+                    for pk in auto_block_pick(fresh, ab_s, _is_trusted, blocked_now):
+                        r = block_ip(a.db, pk["ip"], pk["reason"], pk["scope"])
+                        if r.get("ok"):
+                            key = r.get("key") or pk["ip"]
+                            with lock:
+                                state["blocked"].add(key)
+                            if ab_s["ttl_minutes"]:    # 임시 차단 — N분 뒤 스스로 해제(오발동 자동 복구)
+                                def _auto_unblock(k=key):
+                                    unblock_ip(a.db, k)
+                                    with lock:
+                                        state["blocked"].discard(k)
+                                threading.Timer(ab_s["ttl_minutes"] * 60, _auto_unblock).start()
+                                when = f"{ab_s['ttl_minutes']}분 뒤 자동 해제"
+                            else:
+                                when = "수동 해제까지 유지"
+                            print(f"🚫 자동 차단: {key} ({pk['reason']})")
+                            if channels:
+                                send_notification(f"[{_BRAND}] 🚫 자동 차단: {key} — {pk['reason']} "
+                                                  f"({when} · 상황판에서 즉시 해제 가능)")
+                        elif channels and r.get("status") == "failed":
+                            send_notification(f"[{_BRAND}] ⚠ 자동 차단 실패: {pk['ip']} — {r.get('message', '')}")
                 if mon.urls and now_ts - last_check >= interval:
                     last_check = now_ts
                     for url, what, detail in mon.run():

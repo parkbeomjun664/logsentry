@@ -2863,3 +2863,72 @@ class TestProcWatch(unittest.TestCase):
             self.assertEqual(len(alerts), 1)
             self.assertIn("수상한 프로그램 실행", sent[0])
             self.assertEqual(logsentry.load_proc_state(d)["bookmark"], 801)
+
+
+class TestAutoBlock(unittest.TestCase):
+    """고신뢰 사고(미끼·비밀경로) 자동 차단 — 무엇을 막고 무엇을 '절대' 안 막는지 고정한다."""
+
+    def setUp(self):
+        old = logsentry._TRUSTED_IPS
+        logsentry._TRUSTED_IPS = ("203.0.113.9",)
+        self.addCleanup(setattr, logsentry, "_TRUSTED_IPS", old)
+
+    def s(self, **kw):
+        return logsentry.auto_block_settings(dict({"enabled": True}, **kw))
+
+    def test_settings_normalize_and_drop_unsafe_types(self):
+        s = logsentry.auto_block_settings({"enabled": True, "on_types": ["honey", "login", "exposure", "rate"],
+                                           "ttl_minutes": -5, "scope": "weird"})
+        self.assertEqual(s["on_types"], ["honey", "exposure"])   # login·rate 같은 저신뢰 유형은 버림
+        self.assertEqual(s["ttl_minutes"], 0)                    # 음수는 0(수동 해제)
+        self.assertEqual(s["scope"], "ip")                       # 모르는 값은 ip
+        self.assertFalse(logsentry.auto_block_settings({})["enabled"])   # 기본 꺼짐
+
+    def test_picks_only_configured_high_confidence_types(self):
+        incs = [{"ip": "203.0.113.5", "type": "honey"},
+                {"ip": "203.0.113.6", "type": "exposure"},
+                {"ip": "203.0.113.7", "type": "login"},          # 저신뢰 — 자동 차단 안 함
+                {"ip": "203.0.113.8", "type": "attack_ok"}]      # 기본 on_types 엔 없음 → 제외
+        picks = logsentry.auto_block_pick(incs, self.s())
+        self.assertEqual([p["ip"] for p in picks], ["203.0.113.5", "203.0.113.6"])
+        self.assertTrue(all("자동 차단" in p["reason"] for p in picks))
+
+    def test_never_blocks_trusted_private_self_badformat_or_already(self):
+        incs = [{"ip": "203.0.113.9", "type": "honey"},   # 신뢰 IP
+                {"ip": "192.168.0.5", "type": "honey"},   # 사설(사내)
+                {"ip": "127.0.0.1", "type": "honey"},     # 자기자신
+                {"ip": "nope", "type": "honey"},          # 형식 오류
+                {"ip": "203.0.113.5", "type": "honey"}]   # 이미 막힘
+        self.assertEqual(logsentry.auto_block_pick(incs, self.s(), blocked={"203.0.113.5"}), [])
+
+    def test_private_blocked_only_when_skip_private_false(self):
+        incs = [{"ip": "192.168.0.5", "type": "honey"}]
+        self.assertEqual(logsentry.auto_block_pick(incs, self.s(skip_private=False))[0]["ip"], "192.168.0.5")
+        self.assertEqual(logsentry.auto_block_pick(incs, self.s(skip_private=True)), [])
+
+    def test_disabled_or_no_types_picks_nothing(self):
+        incs = [{"ip": "203.0.113.5", "type": "honey"}]
+        self.assertEqual(logsentry.auto_block_pick(incs, logsentry.auto_block_settings({"enabled": False})), [])
+        self.assertEqual(logsentry.auto_block_pick(incs, self.s(on_types=["login"])), [])
+
+    def test_subnet_scope_dedupes_by_24(self):
+        incs = [{"ip": "203.0.113.5", "type": "honey"}, {"ip": "203.0.113.6", "type": "honey"}]
+        picks = logsentry.auto_block_pick(incs, self.s(scope="subnet"))
+        self.assertEqual(len(picks), 1)                   # 같은 /24 는 한 번만
+        self.assertEqual(picks[0]["scope"], "subnet")
+        self.assertEqual(logsentry.auto_block_pick(incs, self.s(scope="subnet"), blocked={"203.0.113.0/24"}), [])
+
+    def test_end_to_end_from_detected_incidents(self):
+        # 실제 탐지 경로: 미끼 주소 접근 로그 → detect_incidents → auto_block_pick 이 그 IP 를 고른다
+        old = logsentry._HONEY_PATHS
+        logsentry._HONEY_PATHS = ("/admin-trap",)
+        self.addCleanup(setattr, logsentry, "_HONEY_PATHS", old)
+        e = {"ip": "203.0.113.50", "path": "/admin-trap", "status": 404, "method": "GET",
+             "ts": datetime(2026, 12, 31, 10, 0, 0), "ua": "curl/8"}
+        incs = logsentry.detect_incidents([e])
+        self.assertTrue(any(i["type"] == "honey" for i in incs))
+        picks = logsentry.auto_block_pick(incs, self.s())
+        self.assertEqual([p["ip"] for p in picks], ["203.0.113.50"])
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
